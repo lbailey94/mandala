@@ -21,6 +21,7 @@ from pathlib import Path
 from . import trace_guard
 from .errors import PreflightError
 from .gnosis import GnosisTelemetry
+from .kekkai_neural import KekkaiStatsMirror, classify_command_plan
 from .pre_command import (
     PolicyError,
     check_covert_egress_destinations,
@@ -1186,6 +1187,8 @@ class Orchestrator:
         gate_did: str | None = None,
         runner=None,
         gnosis_path: str | Path | None = None,
+        kekkai_sock_path: str | Path | None = None,
+        kekkai_stats_path: str | Path | None = None,
     ):
         if RECEIPT_IMPORT_ERROR is not None:
             raise PreflightError(
@@ -1266,6 +1269,12 @@ class Orchestrator:
             policy_version=self.policy_version,
             receipt_spec=RECEIPT_SPEC,
             mirror_path=gnosis_path,
+        )
+        self._kekkai_sock_path = Path(kekkai_sock_path) if kekkai_sock_path is not None else None
+        self.kekkai_stats = KekkaiStatsMirror(
+            kekkai_stats_path
+            if kekkai_stats_path is not None
+            else (os.environ.get("MANDALA_KEKKAI_STATS_PATH") or None)
         )
 
     def _slot_counts(self) -> dict[str, int]:
@@ -1919,6 +1928,7 @@ class Orchestrator:
         slot_vfs = pass_record.get("vfs")
         slot_policy = pass_record.get("policy")
         pre_cmd_result = None
+        kekkai_result = None
         if slot_vfs is not None or slot_policy is not None:
             plan = parse_payload(payload_ref)
             try:
@@ -1936,6 +1946,36 @@ class Orchestrator:
                     slot_counts=self._slot_counts(),
                 )
                 raise
+            if isinstance(slot_policy, dict) and (
+                slot_policy.get("kekkai_advisory") or slot_policy.get("kekkai_enforce_veto")
+            ):
+                kekkai_result = classify_command_plan(
+                    plan,
+                    sock_path=self._kekkai_sock_path,
+                )
+                self.kekkai_stats.record(kekkai_result)
+                if slot_policy.get("kekkai_enforce_veto") and kekkai_result.get("verdict") == "veto":
+                    trace_step = {
+                        "type": "exec",
+                        "target": plan.get("program", "unknown"),
+                        "ok": False,
+                        "out_of_scope": True,
+                        "scope": "kekkai_neural_veto",
+                        "detail": kekkai_result.get("output_preview", "neural kekkai veto"),
+                        "evidence_sha256": kekkai_result.get("rationale_sha256"),
+                    }
+                    self.gnosis.record_denial(
+                        rule="kekkai_neural_veto",
+                        scope="kekkai_neural_veto",
+                        runner=self.runner,
+                        slot_counts=self._slot_counts(),
+                    )
+                    raise PolicyError(
+                        "local Kekkai neural gate vetoed command plan",
+                        rule="kekkai_neural_veto",
+                        target=str(plan.get("program", "unknown")),
+                        trace_step=trace_step,
+                    )
         previous_state = slot["state"]
         jti = self._consume_exec_jti(claims, slot_id)
 
@@ -2118,6 +2158,8 @@ class Orchestrator:
             response["stderr_hash"] = result.stderr_hash
         if pre_cmd_result is not None and pre_cmd_result.get("mode") != "legacy":
             response["pre_command"] = pre_cmd_result
+        if kekkai_result is not None:
+            response["kekkai_advisory"] = kekkai_result
         if trace_guard_result is not None:
             response["trace_guard"] = trace_guard_result
         if vishnu_rebirth is not None:

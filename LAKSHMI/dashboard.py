@@ -5,6 +5,7 @@ Serves a static page and a tiny JSON API on 127.0.0.1 (default :3109):
 
     GET /             the dashboard page
     GET /mandala      the living-Mandala view (P0 encoding harness)
+    GET /shell        unified Mandala Shell radial command palette (IDE/OS/Browser)
     GET /api/live     latest mirror snapshot + sampler meta, annotated with
                       freshness (age/stale) and per-policy explain/band zones
     GET /api/history  mirror windows (hours/limit), enriched from the galaxy
@@ -18,6 +19,8 @@ Serves a static page and a tiny JSON API on 127.0.0.1 (default :3109):
     GET /api/gnosis   unified read-only Gnosis Portal snapshot (`gnosis.portal.v1`)
                       combining Lakshmi, gate-lite runner/receipt telemetry, and
                       installed Kekkai organ status (explicit feed_ok/stale)
+    GET /api/shell    unified Mandala Shell state (`mandala.shell.v1`) with
+                      4 local+cloud planes and 6 consent/rollback radial wedges
     GET /api/healthz  this server + WM link state
 
 No dependencies and no writes: the sampler owns the mirror files, WM owns the
@@ -49,7 +52,14 @@ KEKKAI_STATS_DEFAULT = os.path.expanduser(
 MODELS_DIR_DEFAULT = os.path.expanduser(
     os.environ.get("WM_MODELS_DIR", "~/.local/share/whitemagic/models")
 )
+HUGINN_SOCK_DEFAULT = os.path.join(
+    os.environ.get("WM_TRICAMERAL_SOCK_DIR", "/tmp"), "wm_huginn.sock"
+)
+SANGHA_BOARD_DEFAULT = os.path.expanduser(
+    os.environ.get("MANDALA_SANGHA_BOARD_DIR", "~/SharedWorkspace/board")
+)
 GNOSIS_PORTAL_SCHEMA = "gnosis.portal.v1"
+MANDALA_SHELL_SCHEMA = "mandala.shell.v1"
 KEKKAI_KNOWN_ORGANS = (
     ("huginn-3-cua", "huginn3_cua_school_v2.tm7b"),
     ("huginn-3", "huginn3_school_v4.tm7b"),
@@ -752,6 +762,150 @@ def gnosis_portal_snapshot(
     }
 
 
+def _probe_sangha_board(board_dir: str | None) -> dict:
+    if not board_dir or not os.path.isdir(board_dir):
+        return {"feed_ok": False, "recent_posts": 0, "active_claim_files": 0, "error": "board dir absent"}
+    try:
+        names = [
+            entry.name
+            for entry in os.scandir(board_dir)
+            if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False)
+        ]
+    except OSError as exc:
+        return {"feed_ok": False, "recent_posts": 0, "active_claim_files": 0, "error": str(exc)}
+    names.sort(reverse=True)
+    recent = names[:25]
+    claim_count = sum(1 for name in recent if "-claim-" in name)
+    return {
+        "feed_ok": True,
+        "recent_posts": len(names),
+        "active_claim_files": claim_count,
+        "latest_post": recent[0] if recent else None,
+        "error": None,
+    }
+
+
+def mandala_shell_snapshot(
+    state_dir: str,
+    gate_telemetry_path: str | None = None,
+    kekkai_stats_path: str | None = None,
+    models_dir: str | None = None,
+    huginn_sock_path: str | None = None,
+    board_dir: str | None = None,
+    now: float | None = None,
+) -> dict:
+    """Unified read-only Mandala Shell snapshot (`mandala.shell.v1`) for IDE/OS/Browser cockpit."""
+    gnosis = gnosis_portal_snapshot(
+        state_dir,
+        gate_telemetry_path=gate_telemetry_path,
+        kekkai_stats_path=kekkai_stats_path,
+        models_dir=models_dir,
+        now=now,
+    )
+    sock = HUGINN_SOCK_DEFAULT if huginn_sock_path is None else huginn_sock_path
+    huginn_online = bool(sock and os.path.exists(sock))
+    kvm_rw = os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)
+    sangha = _probe_sangha_board(SANGHA_BOARD_DEFAULT if board_dir is None else board_dir)
+
+    gl = gnosis["gate_lite"]
+    kk = gnosis["kekkai"]
+    lk = gnosis["lakshmi"]
+    runner = gl.get("runner") or {}
+    counters = gl.get("counters") or {}
+    denies = int(counters.get("exec_denied_pre_command") or 0) + int(counters.get("exec_denied_covert_egress") or 0)
+
+    wedges = [
+        {
+            "id": "os_harmony",
+            "label": "OS Harmony",
+            "plane": "OS / Lakshmi",
+            "status": "ok" if lk["feed_ok"] and not lk["stale"] else "stale",
+            "metric": f"{lk['harmony_score']:.2f}" if isinstance(lk["harmony_score"], (int, float)) else "–",
+            "why": "Read-only 7-dim Harmony Vector (Gini CPU fairness, PSI responsiveness/stability, energy, dharma, karma debt).",
+            "rollback_hint": "Notify-only by default; set WM_ACTUATION=0 to force Observe globally within one window.",
+            "command": "python3 LAKSHMI/lakshmi.py --once --json",
+        },
+        {
+            "id": "ide_confinement",
+            "label": "IDE Sandbox",
+            "plane": "IDE / Gate-Lite",
+            "status": "ok" if gl["feed_ok"] and not gl["stale"] else "idle",
+            "metric": str(runner.get("sandbox_class") or "standby"),
+            "why": "Enforces 4-tier kernel confinement (pre_command VFS -> Landlock ABI 8 -> bwrap+Landlock -> Firecracker KVM).",
+            "rollback_hint": "Use mandala-ctl kill <slot> (SIGTERM->SIGKILL) or exec --auto-rollback for Vishnu git rebirth.",
+            "command": "mandala-ctl --auto-runner status",
+        },
+        {
+            "id": "local_kekkai",
+            "label": "Kekkai $0",
+            "plane": "Local Brain / CUA",
+            "status": "ok" if huginn_online else "standby",
+            "metric": f"{kk['p50_ms']}ms" if isinstance(kk.get("p50_ms"), (int, float)) else ("live" if huginn_online else "idle"),
+            "why": "Local Safe-Rust Huginn-3 pre-triage organ (<120ms @ max_new=4) advising on shell/browser intents under Closure 1.",
+            "rollback_hint": "Advisory-only unless kekkai_enforce_veto=true; deterministic pre_command + Landlock cannot be overridden.",
+            "command": "wm-huginn kekkai \"<command>\"",
+        },
+        {
+            "id": "dual_provenance",
+            "label": "CPR Dual",
+            "plane": "Provenance / SCITT",
+            "status": "ok" if gl["feed_ok"] else "ready",
+            "metric": f"{denies} denies" if gl["feed_ok"] else "0.5 dual",
+            "why": "Offline-verifiable Ed25519 Continuity Receipts checked independently by Python 0.5.5 and Rust 0.5.3 verifiers.",
+            "rollback_hint": "Any Python/Rust disagreement fails closed as DISAGREEMENT; bundles remain immutable forensic evidence.",
+            "command": "continuity-receipt-verify <bundle.json>",
+        },
+        {
+            "id": "sangha_mesh",
+            "label": "IndraNet",
+            "plane": "Mesh / Sangha",
+            "status": "ok" if sangha["feed_ok"] else "offline",
+            "metric": f"{sangha['recent_posts']} posts" if sangha["feed_ok"] else "offline",
+            "why": "Cooperative Occupied-Sign leases compile into Landlock --ro/--rw sets; cross-node jobs require 3-hop DelegationProof.",
+            "rollback_hint": "Release or preempt leases cleanly via sangha release; revoke root DIDs on dial-out workers immediately.",
+            "command": "sangha_bridge.compile_sangha_leases(...)",
+        },
+        {
+            "id": "microvm_hard",
+            "label": "Gate-Hard",
+            "plane": "KVM / Firecracker",
+            "status": "ok" if kvm_rw else "unavailable",
+            "metric": "KVM RW" if kvm_rw else "no KVM",
+            "why": "Hardware-isolated Firecracker 1.15.1 microVMs (~7ms snapshot restore) with cpuset & SMT isolation for untrusted code.",
+            "rollback_hint": "Ephemeral copy-on-write rootfs/mem snapshots are discarded on exit; host kernel never shares workload memory.",
+            "command": "MANDALAOS_SOVEREIGN/scripts/verify-firecracker-host.sh --json",
+        },
+    ]
+
+    return {
+        "schema": MANDALA_SHELL_SCHEMA,
+        "generated_at": gnosis["generated_at"],
+        "planes": {
+            "os_lakshmi": {
+                "feed_ok": lk["feed_ok"],
+                "stale": lk["stale"],
+                "harmony_score": lk["harmony_score"],
+            },
+            "ide_gate_lite": {
+                "feed_ok": gl["feed_ok"],
+                "stale": gl["stale"],
+                "sandbox_class": runner.get("sandbox_class"),
+                "denies": denies if gl["feed_ok"] else None,
+            },
+            "brain_kekkai": {
+                "daemon_online": huginn_online,
+                "stats_feed_ok": kk["feed_ok"],
+                "p50_ms": kk.get("p50_ms"),
+                "organs_installed": [o["id"] for o in (kk.get("organs_installed") or [])],
+            },
+            "mesh_sangha": sangha,
+            "kvm_gate_hard": {"kvm_rw": kvm_rw},
+        },
+        "wedges": wedges,
+        "gnosis": gnosis,
+    }
+
+
 def build_api(
     state_dir: str,
     wm: str,
@@ -761,6 +915,8 @@ def build_api(
     gate_telemetry: str | None = None,
     kekkai_stats: str | None = None,
     models_dir: str | None = None,
+    huginn_sock: str | None = None,
+    board_dir: str | None = None,
 ) -> dict:
     class Handler(BaseHTTPRequestHandler):
         server_version = "lakshmi-dashboard/0.1"
@@ -819,6 +975,10 @@ def build_api(
                 return
             if parsed.path in ("/mandala", "/mandala.html"):
                 page = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mandala.html")
+                self._file(page, "text/html; charset=utf-8")
+                return
+            if parsed.path in ("/shell", "/shell.html"):
+                page = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shell.html")
                 self._file(page, "text/html; charset=utf-8")
                 return
             if parsed.path == "/api/live":
@@ -898,6 +1058,18 @@ def build_api(
                         gate_telemetry_path=gate_telemetry,
                         kekkai_stats_path=kekkai_stats,
                         models_dir=models_dir,
+                    )
+                )
+                return
+            if parsed.path == "/api/shell":
+                self._json(
+                    mandala_shell_snapshot(
+                        state_dir,
+                        gate_telemetry_path=gate_telemetry,
+                        kekkai_stats_path=kekkai_stats,
+                        models_dir=models_dir,
+                        huginn_sock_path=huginn_sock,
+                        board_dir=board_dir,
                     )
                 )
                 return

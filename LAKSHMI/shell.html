@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mandala Shell — Unified Local + Cloud Radial Cockpit</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --panel: #161b24;
+    --border: #273042;
+    --text: #e6ecf5;
+    --muted: #8b97ad;
+    --ok: #95e1d3;
+    --warn: #e8c15a;
+    --idle: #6b768c;
+    --accent: #8fb7ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 12px 18px;
+    border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  header h1 { margin: 0; font-size: 14px; letter-spacing: .14em; font-weight: 700; }
+  .pill {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted); text-decoration: none;
+  }
+  .pill a { color: inherit; text-decoration: none; }
+  .spacer { flex: 1; }
+  main {
+    display: grid; grid-template-columns: minmax(320px, 1.1fr) minmax(300px, 0.9fr);
+    gap: 16px; padding: 18px; flex: 1; max-width: 1180px; width: 100%; margin: 0 auto;
+  }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .radial-wrap { display: flex; align-items: center; justify-content: center; min-height: 360px; }
+  svg#radial { width: 100%; max-width: 400px; height: auto; user-select: none; }
+  .wedge { cursor: pointer; transition: opacity .15s ease, transform .15s ease; }
+  .wedge:hover { opacity: 0.95; }
+  .plane-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .plane-card {
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+    font-size: 12px; background: rgba(255,255,255,.02);
+  }
+  .plane-card b { display: block; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .plane-val { font-size: 15px; font-weight: 600; margin-top: 4px; }
+  .explain-box {
+    border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    background: rgba(143, 183, 255, .05); font-size: 13px; line-height: 1.5;
+  }
+  .explain-box h2 { margin: 0 0 6px; font-size: 14px; }
+  .explain-label { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--accent); margin-top: 8px; }
+  code {
+    display: block; margin-top: 6px; padding: 8px 10px; border-radius: 8px;
+    background: #0a0d12; border: 1px solid var(--border); font-size: 12px;
+    color: var(--ok); overflow-x: auto;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>MANDALA SHELL</h1>
+  <span class="pill" id="shell-status">syncing…</span>
+  <span class="spacer"></span>
+  <span class="pill"><a href="/mandala">mandala</a></span>
+  <span class="pill"><a href="/">dashboard</a></span>
+</header>
+<main>
+  <section class="panel">
+    <div class="radial-wrap">
+      <svg id="radial" viewBox="0 0 360 360" role="img" aria-label="Mandala Radial Command Palette"></svg>
+    </div>
+    <div class="plane-grid" id="planes"></div>
+  </section>
+  <section class="panel">
+    <div class="explain-box" id="wedge-detail">
+      <h2>Select any radial wedge</h2>
+      <div>Every agent capability reveals <b>why</b> it requests access, its live health, and <b>how to roll it back</b> (Anti-Maya / Informed Consent).</div>
+    </div>
+  </section>
+</main>
+<script>
+const COLORS = { ok: "#95e1d3", stale: "#e8c15a", idle: "#8fb7ff", standby: "#c9b6e4", ready: "#a8cfe8", offline: "#6b768c", unavailable: "#6b768c" };
+let selectedId = null;
+let lastData = null;
+
+function polar(cx, cy, r, deg) {
+  const rad = (deg - 90) * Math.PI / 180;
+  return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+}
+function arcPath(cx, cy, r1, r2, a0, a1) {
+  const [x0, y0] = polar(cx, cy, r2, a0);
+  const [x1, y1] = polar(cx, cy, r2, a1);
+  const [x2, y2] = polar(cx, cy, r1, a1);
+  const [x3, y3] = polar(cx, cy, r1, a0);
+  const large = (a1 - a0) > 180 ? 1 : 0;
+  return `M ${x0} ${y0} A ${r2} ${r2} 0 ${large} 1 ${x1} ${y1} L ${x2} ${y2} A ${r1} ${r1} 0 ${large} 0 ${x3} ${y3} Z`;
+}
+function renderDetail(w) {
+  const box = document.getElementById("wedge-detail");
+  if (!w) return;
+  box.innerHTML =
+    `<h2>${w.label} <span style="color:var(--muted);font-weight:400">· ${w.plane}</span></h2>` +
+    `<div>Status: <b style="color:${COLORS[w.status] || "#e6ecf5"}">${w.status}</b> · Live: <b>${w.metric}</b></div>` +
+    `<div class="explain-label">Why this plane exists</div><div>${w.why}</div>` +
+    `<div class="explain-label">How to roll back / kill switch</div><div>${w.rollback_hint}</div>` +
+    `<div class="explain-label">Inspect command</div><code>${w.command}</code>`;
+}
+function renderShell(data) {
+  lastData = data;
+  const svg = document.getElementById("radial");
+  const wedges = data.wedges || [];
+  const step = 360 / Math.max(wedges.length, 1);
+  const score = data.planes && data.planes.os_lakshmi && typeof data.planes.os_lakshmi.harmony_score === "number"
+    ? data.planes.os_lakshmi.harmony_score.toFixed(2) : "–";
+
+  let parts = [];
+  wedges.forEach((w, idx) => {
+    const a0 = idx * step + 2;
+    const a1 = (idx + 1) * step - 2;
+    const mid = (a0 + a1) / 2;
+    const active = selectedId === w.id;
+    const fill = COLORS[w.status] || "#8fb7ff";
+    const [lx, ly] = polar(180, 180, 118, mid);
+    const [mx, my] = polar(180, 180, 134, mid);
+    parts.push(
+      `<g class="wedge" data-id="${w.id}">` +
+      `<path d="${arcPath(180, 180, 68, active ? 168 : 158, a0, a1)}" fill="${fill}" fill-opacity="${active ? 0.34 : 0.16}" stroke="${fill}" stroke-width="${active ? 2.4 : 1.2}"/>` +
+      `<text x="${lx}" y="${ly}" text-anchor="middle" fill="#e6ecf5" font-size="11" font-weight="600">${w.label}</text>` +
+      `<text x="${mx}" y="${my}" text-anchor="middle" fill="${fill}" font-size="10">${w.metric}</text>` +
+      `</g>`
+    );
+  });
+  parts.push(
+    `<circle cx="180" cy="180" r="56" fill="#0f1218" stroke="#95e1d3" stroke-width="1.5"/>` +
+    `<text x="180" y="176" text-anchor="middle" fill="#8b97ad" font-size="10" letter-spacing="2">BINDU</text>` +
+    `<text x="180" y="198" text-anchor="middle" fill="#e6ecf5" font-size="20" font-weight="700">${score}</text>`
+  );
+  svg.innerHTML = parts.join("");
+  svg.querySelectorAll(".wedge").forEach((g) => {
+    g.addEventListener("click", () => {
+      selectedId = g.getAttribute("data-id");
+      const found = wedges.find((w) => w.id === selectedId);
+      renderShell(lastData);
+      renderDetail(found);
+    });
+  });
+
+  const p = data.planes || {};
+  const planesEl = document.getElementById("planes");
+  planesEl.innerHTML = [
+    ["OS / Lakshmi", p.os_lakshmi && p.os_lakshmi.feed_ok ? `harmony ${score} (${p.os_lakshmi.stale ? "stale" : "live"})` : "feed down"],
+    ["Local $0 Brain", p.brain_kekkai && p.brain_kekkai.daemon_online ? `Huginn-3 online (${p.brain_kekkai.p50_ms ?? "–"}ms)` : `organs: ${(p.brain_kekkai?.organs_installed || []).length}`],
+    ["IDE / Gate-Lite", p.ide_gate_lite && p.ide_gate_lite.feed_ok ? `${p.ide_gate_lite.sandbox_class || "active"} (${p.ide_gate_lite.denies ?? 0} denies)` : "mirror idle"],
+    ["Mesh & KVM", `Sangha ${p.mesh_sangha?.recent_posts ?? 0} · KVM ${p.kvm_gate_hard?.kvm_rw ? "RW" : "off"}`],
+  ].map(([k, v]) => `<div class="plane-card"><b>${k}</b><div class="plane-val">${v}</div></div>`).join("");
+
+  document.getElementById("shell-status").textContent = `mandala.shell.v1 · ${(data.generated_at || "").slice(11, 19)}Z`;
+  if (!selectedId && wedges.length) {
+    selectedId = wedges[0].id;
+    renderDetail(wedges[0]);
+  }
+}
+async function refresh() {
+  try {
+    const r = await fetch("/api/shell", { cache: "no-store" });
+    renderShell(await r.json());
+  } catch (e) {
+    document.getElementById("shell-status").textContent = "shell feed unavailable";
+  }
+}
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+</script>
+</body>
+</html>

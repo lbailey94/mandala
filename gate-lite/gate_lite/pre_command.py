@@ -194,11 +194,15 @@ def validate_policy(policy: Any) -> dict[str, Any]:
     allow_tmp = policy.get("allow_tmp", True)
     block_sidechannel_probes = policy.get("block_sidechannel_probes", mode == "strict")
     block_covert_egress = policy.get("block_covert_egress", mode == "strict")
+    kekkai_advisory = policy.get("kekkai_advisory", False)
+    kekkai_enforce_veto = policy.get("kekkai_enforce_veto", False)
     if (
         not isinstance(block_credentials, bool)
         or not isinstance(allow_tmp, bool)
         or not isinstance(block_sidechannel_probes, bool)
         or not isinstance(block_covert_egress, bool)
+        or not isinstance(kekkai_advisory, bool)
+        or not isinstance(kekkai_enforce_veto, bool)
     ):
         raise ValueError("policy boolean flags must be booleans")
 
@@ -211,6 +215,10 @@ def validate_policy(policy: Any) -> dict[str, Any]:
         normalized["block_sidechannel_probes"] = block_sidechannel_probes
     if block_covert_egress or "block_covert_egress" in policy:
         normalized["block_covert_egress"] = block_covert_egress
+    if kekkai_advisory or "kekkai_advisory" in policy:
+        normalized["kekkai_advisory"] = kekkai_advisory
+    if kekkai_enforce_veto or "kekkai_enforce_veto" in policy:
+        normalized["kekkai_enforce_veto"] = kekkai_enforce_veto
     for key in ("deny_programs", "deny_patterns", "allow_patterns", "deny_egress_hosts"):
         raw_list = policy.get(key, [])
         if not isinstance(raw_list, list) or any(
@@ -395,13 +403,18 @@ def _deny(rule: str, target: str, detail: str) -> None:
 
 
 def _candidate_forms(token: str) -> list[str]:
-    """Produce normalized path forms (expanding `~` and `$HOME` for glob checks)."""
+    """Produce normalized path forms (expanding `~`, `$HOME`, and curl `@path` prefixes)."""
     stripped = token.strip("'\"")
     forms = [stripped]
+    if stripped.startswith("@") and len(stripped) > 1:
+        forms.append(stripped[1:].strip("'\""))
     if "=" in stripped and not stripped.startswith("/"):
         _, _, rhs = stripped.partition("=")
-        if rhs:
-            forms.append(rhs.strip("'\""))
+        rhs_clean = rhs.strip("'\"")
+        if rhs_clean:
+            forms.append(rhs_clean)
+            if rhs_clean.startswith("@") and len(rhs_clean) > 1:
+                forms.append(rhs_clean[1:].strip("'\""))
     expanded: list[str] = []
     for item in forms:
         expanded.append(item)
@@ -437,14 +450,20 @@ def _matches_any(token: str, patterns: list[str] | tuple[str, ...]) -> str | Non
 
 
 def _extract_abs_candidates(token: str) -> list[str]:
-    """Return any POSIX absolute paths carried directly or after `key=value` in a token."""
+    """Return any POSIX absolute paths carried directly, via `@path`, or after `key=[@]value`."""
     cleaned = token.strip("'\"")
     candidates: list[str] = []
+    if cleaned.startswith("@") and len(cleaned) > 1:
+        cleaned_at = cleaned[1:].strip("'\"")
+        if cleaned_at.startswith("/") and not cleaned_at.startswith("//"):
+            candidates.append(cleaned_at)
     if cleaned.startswith("/") and not cleaned.startswith("//"):
         candidates.append(cleaned)
     elif "=" in cleaned and not cleaned.startswith("http"):
         _, _, rhs = cleaned.partition("=")
         rhs = rhs.strip("'\"")
+        if rhs.startswith("@") and len(rhs) > 1:
+            rhs = rhs[1:].strip("'\"")
         if rhs.startswith("/") and not rhs.startswith("//"):
             candidates.append(rhs)
     m = _REDIR_TOKEN_RE.match(cleaned)
@@ -456,9 +475,13 @@ def _extract_abs_candidates(token: str) -> list[str]:
 def _check_traversal(token: str, allowed_roots: list[str]) -> str | None:
     """Return an error target if `token` uses `..` to escape allowed roots."""
     cleaned = token.strip("'\"")
+    if cleaned.startswith("@") and len(cleaned) > 1:
+        cleaned = cleaned[1:].strip("'\"")
     if "=" in cleaned and not cleaned.startswith("/"):
         _, _, rhs = cleaned.partition("=")
         cleaned = rhs.strip("'\"")
+        if cleaned.startswith("@") and len(cleaned) > 1:
+            cleaned = cleaned[1:].strip("'\"")
     if not _has_parent_segment(cleaned):
         return None
     if cleaned.startswith("/"):

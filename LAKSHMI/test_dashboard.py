@@ -452,6 +452,18 @@ class TestGnosisPortal(unittest.TestCase):
                 self.assertEqual(payload["sidecar_summary"]["pre_command_denies"], 3)
                 page = urllib.request.urlopen(f"http://127.0.0.1:{port}/mandala", timeout=3).read().decode()
                 self.assertIn("/api/gnosis", page)
+
+                shell_json = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/shell", timeout=3).read().decode()
+                )
+                self.assertEqual(shell_json["schema"], "mandala.shell.v1")
+                self.assertEqual(len(shell_json["wedges"]), 6)
+                for w in shell_json["wedges"]:
+                    self.assertTrue(w["why"])
+                    self.assertTrue(w["rollback_hint"])
+                shell_html = urllib.request.urlopen(f"http://127.0.0.1:{port}/shell", timeout=3).read().decode()
+                self.assertIn("MANDALA SHELL", shell_html)
+                self.assertIn("/api/shell", shell_html)
             finally:
                 server.shutdown()
                 server.server_close()
