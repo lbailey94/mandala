@@ -78,7 +78,8 @@ PROFILE_WM_SANDBOX_SHA256 = "sha256:e5d26d557efb99e035858289f8520dcbbf2edf992827
 PROFILE_ID_BWRAP_LANDLOCK = "urn:mandala:runner-profile:bwrap-landlock-v1"
 PROFILE_WRAPPER_BWRAP_LANDLOCK_SHA256 = "sha256:96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841"
 PROFILE_ID_FC = "urn:mandala:runner-profile:firecracker-snap-v1"
-PROFILE_WRAPPER_FC_SHA256 = "sha256:51e0786dd761a80bf87b782b14227ba17ef7cbf828676d4256d05fd6a3af4b4a"
+PROFILE_WRAPPER_FC_SHA256 = "sha256:b1ee8dd21d23b4eb91ab4b7870912001157530c890a74c37d4577520a4f8bbb9"
+PROFILE_FC_API_EXEC_SHA256 = "sha256:c1e645465738f9e61acc59f51f125baf34a4f85fdd97761a4d40c408f4705059"
 FC_REQUIRED_ARTIFACTS = ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
 GATE_CLASS = "gate-lite"
 BLOCKED_STATES = ("terminated", "expired", "denied", "frozen", "receipt_incomplete")
@@ -881,6 +882,8 @@ class FirecrackerSnapRunner(SandboxRunner):
         self._expected_image_digests = dict(expected_image_digests) if expected_image_digests else None
         self._expected_firecracker_sha256 = expected_firecracker_sha256
         self._fc_bin: str | None = None
+        self._digest_cache: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+        self._fc_api_exec_mod = None
 
         if (
             self.profile_status == "unqualified"
@@ -912,6 +915,16 @@ class FirecrackerSnapRunner(SandboxRunner):
             return None
         return str(path.resolve())
 
+    def _digest_stat_cached(self, path: str) -> str:
+        st = os.stat(path)
+        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        cached = self._digest_cache.get(path)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        digest = self._digest(path)
+        self._digest_cache[path] = (key, digest)
+        return digest
+
     def _vm_image_digests(self) -> dict[str, str] | None:
         if not self._fc_snapshot_dir or not self._expected_image_digests:
             return None
@@ -926,7 +939,7 @@ class FirecrackerSnapRunner(SandboxRunner):
             try:
                 if not artifact.is_file():
                     return None
-                observed[name] = self._digest(str(artifact))
+                observed[name] = self._digest_stat_cached(str(artifact))
             except OSError:
                 return None
         return observed
@@ -1035,6 +1048,70 @@ class FirecrackerSnapRunner(SandboxRunner):
         if self._smt_isolated:
             fc_env["MANDALA_FC_SMT_ISOLATED"] = "1"
         return super()._popen(slot, plan, env=fc_env)
+
+    @staticmethod
+    def _is_elf(path: str | None) -> bool:
+        if not path:
+            return False
+        try:
+            with open(path, "rb") as f:
+                return f.read(4) == b"\x7fELF"
+        except OSError:
+            return False
+
+    def _load_verified_fc_api_exec(self):
+        api_path = Path(self.runner_path).resolve().parent / "mandala-fc-api-exec.py"
+        if not api_path.is_file():
+            return None
+        digest = self._digest_stat_cached(str(api_path))
+        if digest != PROFILE_FC_API_EXEC_SHA256:
+            raise RunnerProfileError(
+                "runner dependency identity mismatch: mandala-fc-api-exec.py",
+                code="runner_dependency_mismatch",
+                expected=PROFILE_FC_API_EXEC_SHA256,
+                found=digest,
+                action="restore the reviewed mandala-fc-api-exec.py sidecar and retry",
+            )
+        if self._fc_api_exec_mod is None:
+            import importlib.util  # noqa: PLC0415
+
+            spec = importlib.util.spec_from_file_location("_mandala_fc_api_exec", str(api_path))
+            if spec is None or spec.loader is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            self._fc_api_exec_mod = mod
+        return self._fc_api_exec_mod
+
+    def run(self, slot: dict, payload_ref: str, on_spawn=None) -> ExecResult:
+        self._require_profile()
+        if (
+            self.profile_id == PROFILE_ID_FC
+            and self._fc_snapshot_dir
+            and self._is_elf(self._fc_bin)
+            and os.environ.get("MANDALA_FC_EXEC_MODE", "auto") in ("auto", "api-serial")
+        ):
+            mod = self._load_verified_fc_api_exec()
+            if mod is not None:
+                plan = parse_payload(payload_ref)
+                if slot.get("workspace"):
+                    plan["workspace"] = slot["workspace"]
+                snap_root = Path(self._fc_snapshot_dir)
+                try:
+                    rc, out = mod.exec_in_snapshot(
+                        fc_bin=str(self._fc_bin),
+                        vmstate=snap_root / "vmstate.snap",
+                        mem_snap=snap_root / "mem.snap",
+                        program=str(plan["program"]),
+                        args=[str(a) for a in (plan.get("args") or [])],
+                        cpuset=self._cpuset,
+                        timeout_s=float(self._wall_seconds(slot) + 10),
+                        on_spawn=on_spawn,
+                    )
+                    return self._result(plan, rc, out, b"")
+                except TimeoutError:
+                    return self._result(plan, 137, b"", b"", killed_by="wall")
+        return super().run(slot, payload_ref, on_spawn=on_spawn)
 
 
 class SliceRunner(SandboxRunner):

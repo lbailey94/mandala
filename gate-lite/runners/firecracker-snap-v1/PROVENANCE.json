@@ -3,10 +3,12 @@
   "sandbox_class": "microvm-fc",
   "source_repository": "lbailey94/mandala",
   "source_path": "gate-lite/runners/firecracker-snap-v1/mandala-sandbox-firecracker",
-  "sha256": "51e0786dd761a80bf87b782b14227ba17ef7cbf828676d4256d05fd6a3af4b4a",
+  "sha256": "b1ee8dd21d23b4eb91ab4b7870912001157530c890a74c37d4577520a4f8bbb9",
   "receipt_package": "continuity-receipt==0.5.0",
   "dependencies": {
-    "jq": "59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566"
+    "jq": "59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566",
+    "mandala-fc-api-exec.py": "c1e645465738f9e61acc59f51f125baf34a4f85fdd97761a4d40c408f4705059",
+    "mandala-guest-init.c": "86bbea58da9b161837c8462a7bd7eac6be6ba7909624181c02697ee636d8f31e"
   },
   "required_vm_artifacts": [
     "kernel.bin",
@@ -14,5 +16,5 @@
     "mem.snap",
     "vmstate.snap"
   ],
-  "publication_status": "snapshot microVM profile (fail-closed pending host firecracker binary and pinned VM snapshot images)"
+  "publication_status": "snapshot microVM profile (live Firecracker 1.15.1 API-socket LoadSnapshot + static C execvp guest agent over ttyS0)"
 }

@@ -11,7 +11,28 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gate_lite.errors import PreflightError  # noqa: E402
-from gate_lite.orchestrator import EmitterError, Orchestrator, build_runner  # noqa: E402
+from gate_lite.homeostat import evaluate_homeostat  # noqa: E402
+from gate_lite.pre_command import PolicyError, evaluate_pre_command  # noqa: E402
+from gate_lite.sangha_bridge import OccupiedScopeError, compile_sangha_leases  # noqa: E402
+
+
+def _parse_payload_light(payload_ref: str) -> dict:
+    """Zero-cryptography payload parser for fast CLI `gate-check`."""
+    import shlex  # noqa: PLC0415
+
+    text = payload_ref.strip()
+    if text.startswith("{"):
+        data = json.loads(text)
+        program = data.get("program")
+        if not isinstance(program, str) or not program:
+            raise ValueError("payload envelope needs a non-empty string 'program'")
+        args = data.get("args", [])
+        declared = data.get("egress", [])
+        return {"program": program, "args": args, "declared": declared, "egress": declared}
+    parts = shlex.split(text)
+    if not parts:
+        raise ValueError("empty payload")
+    return {"program": parts[0], "args": parts[1:], "declared": [], "egress": []}
 
 RUNNER_PROFILE_MAP = {
     "bwrap-landlock-v1": "runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock",
@@ -54,7 +75,9 @@ def resolve_grimoire_runner(root: Path, profile_path: Path | None = None) -> tup
     return None, f"unsupported Grimoire runner_profile: {runner_id!r}"
 
 
-def build_orchestrator(args) -> Orchestrator:
+def build_orchestrator(args):
+    from gate_lite.orchestrator import Orchestrator, build_runner  # noqa: PLC0415
+
     runner_path = args.runner or os.environ.get("WM_GATELITE_RUNNER")
     auto_flag = getattr(args, "auto_runner", False) or (runner_path == "auto")
     grimoire_diag = None
@@ -136,6 +159,17 @@ def main(argv=None) -> int:
         default=None,
         help="path to a JSON agent trace evaluated by the PEB-23 trace guard and bound into task.execution",
     )
+    exec_cmd.add_argument(
+        "--auto-rollback",
+        action="store_true",
+        help="Vishnu-Aspect auto-rollback: quarantine dirty workspace and restore pre-exec git baseline on Metsu",
+    )
+    exec_cmd.add_argument(
+        "--homeostat",
+        action="store_true",
+        help="check Lakshmi homeostasis before spawning; shed load on critical regime unless WM_ACTUATION=0",
+    )
+    exec_cmd.add_argument("--lakshmi-dir", default=None, help="override Lakshmi mirror dir for --homeostat")
 
     settle = sub.add_parser("settle")
     settle.add_argument("--tenant", required=True)
@@ -178,13 +212,181 @@ def main(argv=None) -> int:
     receipt.add_argument("--task-id", required=True)
     receipt.add_argument("--verdict", action="store_true")
 
+    # -- CLI-first Command & Control plane (agent-automatable JSON) --------
+    homeostat_cmd = sub.add_parser("homeostat", help="Read Lakshmi Harmony Vector and compute CLI execution budget")
+    homeostat_cmd.add_argument("--lakshmi-dir", default=None)
+
+    shell_cmd = sub.add_parser("shell", help="Emit unified mandala.shell.v1 CLI estate snapshot (zero GUI)")
+    shell_cmd.add_argument("--lakshmi-dir", default=None)
+    shell_cmd.add_argument("--gate-telemetry", default=None)
+    shell_cmd.add_argument("--kekkai-stats", default=None)
+    shell_cmd.add_argument("--board-dir", default=None)
+
+    gc = sub.add_parser("gate-check", help="Pre-flight check payload against pre_command, Kekkai, and Lakshmi homeostat")
+    gc.add_argument("--payload-ref", required=True)
+    gc.add_argument("--workspace", default="/workspace")
+    gc.add_argument("--strict", action="store_true")
+    gc.add_argument("--kekkai", action="store_true", help="also consult local $0 Huginn-3 AF_UNIX Kekkai")
+    gc.add_argument("--kekkai-enforce", action="store_true", help="exit non-zero if Huginn-3 vetoes")
+    gc.add_argument("--homeostat", action="store_true", help="include Lakshmi homeostatic regime check")
+    gc.add_argument("--lakshmi-dir", default=None)
+
+    vd = sub.add_parser("verify-dual", help="Dual-verify CPR 0.5 bundle with Python + independent Rust verifier")
+    vd.add_argument("--bundle", required=True, help="path to CPR JSON bundle")
+    vd.add_argument("--rust-verifier", default=None)
+    vd.add_argument("--require-rust", action="store_true")
+
+    sc = sub.add_parser("sangha-compile", help="Compile Sangha claims into VFS mounts & Landlock --ro/--rw flags")
+    sc.add_argument("--agent", required=True)
+    sc.add_argument("--rw", action="append", default=[])
+    sc.add_argument("--ro", action="append", default=[])
+    sc.add_argument("--claims-json", default=None, help="JSON file containing active Sangha claims list")
+    sc.add_argument("--allow-net", action="store_true")
+
+    dl = sub.add_parser("delegate", help="Mint, attenuate, or verify Ed25519 DelegationProof chains")
+    dl_sub = dl.add_subparsers(dest="delegate_cmd", required=True)
+    dl_mint = dl_sub.add_parser("mint")
+    dl_mint.add_argument("--root-key", required=True, help="path to raw 32-byte Ed25519 private key")
+    dl_mint.add_argument("--subject", required=True)
+    dl_mint.add_argument("--cap", action="append", required=True)
+    dl_mint.add_argument("--ttl-s", type=int, default=3600)
+    dl_ext = dl_sub.add_parser("extend")
+    dl_ext.add_argument("--chain-json", required=True)
+    dl_ext.add_argument("--parent-key", required=True)
+    dl_ext.add_argument("--child", required=True)
+    dl_ext.add_argument("--cap", action="append", required=True)
+    dl_ext.add_argument("--ttl-s", type=int, default=1800)
+    dl_ver = dl_sub.add_parser("verify")
+    dl_ver.add_argument("--chain-json", required=True)
+    dl_ver.add_argument("--trusted-root", action="append", default=[])
+    dl_ver.add_argument("--required-cap", default=None)
+    dl_ver.add_argument("--expected-subject", default=None)
+
     args = parser.parse_args(argv)
+
+    # Stateless / read-only C2 commands run without requiring an Orchestrator state dir
+    if args.cmd == "homeostat":
+        out = evaluate_homeostat(args.lakshmi_dir)
+        print(json.dumps(out, indent=2))
+        return 4 if out["budget"]["shed_load"] else 0
+
+    if args.cmd == "shell":
+        lakshmi_dir = Path(args.lakshmi_dir).expanduser() if args.lakshmi_dir else (Path.home() / ".local" / "share" / "lakshmi")
+        sys.path.insert(0, str(ROOT.parent / "LAKSHMI"))
+        import dashboard as lakshmi_dash  # noqa: PLC0415
+
+        snap = lakshmi_dash.mandala_shell_snapshot(
+            str(lakshmi_dir),
+            gate_telemetry_path=args.gate_telemetry,
+            kekkai_stats_path=args.kekkai_stats,
+            board_dir=args.board_dir,
+        )
+        snap["homeostat"] = evaluate_homeostat(lakshmi_dir)
+        print(json.dumps(snap, indent=2))
+        return 0
+
+    if args.cmd == "gate-check":
+        plan = _parse_payload_light(args.payload_ref)
+        policy = {"mode": "strict" if args.strict else "default"}
+        out: dict = {"allowed": True, "policy_mode": policy["mode"]}
+        try:
+            out["pre_command"] = evaluate_pre_command(plan, workspace=args.workspace, policy=policy)
+        except PolicyError as exc:
+            out["allowed"] = False
+            out["denial"] = exc.as_dict()
+            print(json.dumps(out, indent=2))
+            return 2
+        if args.homeostat:
+            hs = evaluate_homeostat(args.lakshmi_dir)
+            out["homeostat"] = hs
+            if hs["budget"]["shed_load"]:
+                out["allowed"] = False
+                out["shed_load"] = True
+                print(json.dumps(out, indent=2))
+                return 4
+        if args.kekkai or args.kekkai_enforce:
+            from gate_lite.kekkai_neural import classify_command_plan  # noqa: PLC0415
+
+            kk = classify_command_plan(plan)
+            out["kekkai"] = kk
+            if args.kekkai_enforce and kk.get("verdict") == "veto":
+                out["allowed"] = False
+                print(json.dumps(out, indent=2))
+                return 2
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.cmd == "verify-dual":
+        from gate_lite.dual_verify import verify_bundle_dual  # noqa: PLC0415
+
+        bundle = json.loads(Path(args.bundle).read_text(encoding="utf-8"))
+        out = verify_bundle_dual(
+            bundle,
+            rust_verifier_bin=args.rust_verifier,
+            require_rust=args.require_rust,
+        )
+        print(json.dumps(out, indent=2))
+        return 0 if out["trusted"] else 1
+
+    if args.cmd == "sangha-compile":
+        claims = json.loads(Path(args.claims_json).read_text(encoding="utf-8")) if args.claims_json else []
+        try:
+            out = compile_sangha_leases(
+                claims,
+                agent_id=args.agent,
+                requested_write_scopes=args.rw,
+                requested_read_scopes=args.ro,
+                allow_net=args.allow_net,
+            )
+        except OccupiedScopeError as exc:
+            print(json.dumps(exc.as_dict(), indent=2), file=sys.stderr)
+            return 3
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.cmd == "delegate":
+        import time as _time  # noqa: PLC0415
+        from continuity_receipt import keys as cr_keys  # noqa: PLC0415
+        from gate_lite.delegation import (  # noqa: PLC0415
+            DelegationError,
+            delegate_token,
+            mint_identity_token,
+            verify_delegation_chain,
+        )
+
+        try:
+            if args.delegate_cmd == "mint":
+                sk = cr_keys.private_from_raw(Path(args.root_key).read_bytes())
+                root_did = cr_keys.pubkey_to_did_key(sk.public_key())
+                tok = mint_identity_token(root_did, sk, args.subject, args.cap, int(_time.time()) + args.ttl_s)
+                print(json.dumps([tok], indent=2))
+                return 0
+            if args.delegate_cmd == "extend":
+                parent_chain = json.loads(Path(args.chain_json).read_text(encoding="utf-8"))
+                sk = cr_keys.private_from_raw(Path(args.parent_key).read_bytes())
+                chain = delegate_token(parent_chain, sk, args.child, args.cap, int(_time.time()) + args.ttl_s)
+                print(json.dumps(chain, indent=2))
+                return 0
+            chain = json.loads(Path(args.chain_json).read_text(encoding="utf-8"))
+            verified = verify_delegation_chain(
+                chain,
+                trusted_roots=set(args.trusted_root) if args.trusted_root else None,
+                required_capability=args.required_cap,
+                expected_subject=args.expected_subject,
+            )
+            print(json.dumps(verified, indent=2))
+            return 0
+        except DelegationError as exc:
+            print(json.dumps({"error": exc.code, "detail": str(exc)}), file=sys.stderr)
+            return 2
     token = None
     if args.cmd == "exec":
         token = sys.stdin.readline().rstrip("\r\n") if args.token_stdin else args.token
         if not token:
             print(json.dumps({"error": "token_required", "detail": "pass token input is empty"}), file=sys.stderr)
             return 2
+
+    from gate_lite.orchestrator import EmitterError  # noqa: PLC0415
 
     try:
         orch = build_orchestrator(args)
@@ -206,6 +408,10 @@ def main(argv=None) -> int:
                 idempotency_key=args.idempotency_key,
             )
         elif args.cmd == "exec":
+            hs = evaluate_homeostat(args.lakshmi_dir) if args.homeostat else None
+            if hs and hs["budget"]["shed_load"]:
+                print(json.dumps({"error": "homeostatic_shed_load", "homeostat": hs}), file=sys.stderr)
+                return 4
             output = orch.exec_(
                 args.tenant,
                 args.slot,
@@ -213,7 +419,10 @@ def main(argv=None) -> int:
                 idempotency_key=args.idempotency_key,
                 token=token,
                 trace_path=args.trace,
+                auto_rollback=args.auto_rollback,
             )
+            if hs is not None:
+                output["homeostat"] = {"regime": hs["regime"], "harmony_score": hs["harmony_score"]}
         elif args.cmd == "settle":
             output = orch.settle(args.tenant, args.slot, args.rail, args.rail_ref, args.minor)
         elif args.cmd == "terminate":

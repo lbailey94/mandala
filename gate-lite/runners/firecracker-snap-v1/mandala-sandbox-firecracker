@@ -77,10 +77,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp --reflink=auto --sparse=always "$snap_dir/rootfs.ext4" "$run_dir/rootfs.ext4"
-cp --reflink=auto --sparse=always "$snap_dir/mem.snap" "$run_dir/mem.snap"
-cp "$snap_dir/vmstate.snap" "$run_dir/vmstate.snap"
-
 if [ "${#exec_args[@]}" -eq 0 ]; then
   args_json="[]"
 else
@@ -103,6 +99,32 @@ jq -cn \
   --argjson rw "$rw_json" \
   '{schema: "wm-sandbox-exec-v1", program: $program, args: $args, net: $net, workspace: $workspace, rw: $rw}' \
   >"$run_dir/payload.json"
+
+# Dispatch to live Firecracker 1.15.1 API-socket + framed ttyS0 executor when
+# `$fc_bin` is a native ELF binary (or MANDALA_FC_EXEC_MODE=api-serial).
+# Firecracker maps mem.snap MAP_PRIVATE (kernel CoW in RAM), avoiding a 128 MiB disk copy per run.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+api_exec="$script_dir/mandala-fc-api-exec.py"
+is_elf=0
+if [ "$(head -c 4 "$fc_bin" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+  is_elf=1
+fi
+if [ "${MANDALA_FC_EXEC_MODE:-auto}" = "api-serial" ] || { [ "${MANDALA_FC_EXEC_MODE:-auto}" = "auto" ] && [ "$is_elf" = 1 ]; }; then
+  if [ ! -f "$api_exec" ]; then
+    echo "mandala-sandbox-firecracker: missing sidecar $api_exec" >&2
+    exit 65
+  fi
+  python3 "$api_exec" \
+    --fc-bin "$fc_bin" \
+    --vmstate "$snap_dir/vmstate.snap" \
+    --mem "$snap_dir/mem.snap" \
+    --payload "$run_dir/payload.json"
+  exit $?
+fi
+
+cp --reflink=auto --sparse=always "$snap_dir/rootfs.ext4" "$run_dir/rootfs.ext4"
+cp --reflink=auto --sparse=always "$snap_dir/mem.snap" "$run_dir/mem.snap"
+cp "$snap_dir/vmstate.snap" "$run_dir/vmstate.snap"
 
 jq -cn \
   --arg snap "$run_dir/vmstate.snap" \

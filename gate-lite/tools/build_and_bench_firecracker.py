@@ -84,19 +84,31 @@ def build_busybox_images(snap_dir: Path) -> tuple[Path, Path]:
         bb_dst = root / "bin" / "busybox"
         shutil.copy2(busybox, bb_dst)
         bb_dst.chmod(0o755)
-        for cmd in ("sh", "echo", "cat", "sleep", "mount", "poweroff", "ls", "uname"):
+        for cmd in ("sh", "echo", "cat", "sleep", "mount", "poweroff", "ls", "uname", "id", "test", "pwd", "wc"):
             os.symlink("busybox", root / "bin" / cmd)
-        init_script = root / "init"
-        init_script.write_text(
-            "#!/bin/sh\n"
-            "mount -t proc proc /proc 2>/dev/null || true\n"
-            "mount -t sysfs sysfs /sys 2>/dev/null || true\n"
-            "echo MANDALA_FC_BOOT_OK\n"
-            "while true; do sleep 1; done\n",
-            encoding="utf-8",
-        )
-        init_script.chmod(0o755)
-        shutil.copy2(init_script, root / "sbin" / "init")
+
+        guest_init_c = Path(__file__).resolve().parents[1] / "runners" / "firecracker-snap-v1" / "mandala-guest-init.c"
+        init_bin = root / "init"
+        if guest_init_c.is_file() and shutil.which("gcc"):
+            subprocess.run(
+                ["gcc", "-O2", "-static", str(guest_init_c), "-o", str(init_bin)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            init_bin.chmod(0o755)
+            shutil.copy2(init_bin, root / "sbin" / "init")
+        else:
+            init_bin.write_text(
+                "#!/bin/sh\n"
+                "mount -t proc proc /proc 2>/dev/null || true\n"
+                "mount -t sysfs sysfs /sys 2>/dev/null || true\n"
+                "echo MANDALA_FC_READY\n"
+                "while true; do sleep 1; done\n",
+                encoding="utf-8",
+            )
+            init_bin.chmod(0o755)
+            shutil.copy2(init_bin, root / "sbin" / "init")
 
         # 1. Build initrd.cpio (works even when distro kernel builds virtio_blk as module)
         with initrd.open("wb") as out_fh:
@@ -190,7 +202,7 @@ def create_live_snapshot(fc_bin: Path, snap_dir: Path, rootfs: Path, initrd: Pat
                 deadline = time.perf_counter() + 15.0
                 while time.perf_counter() < deadline:
                     txt = log_out.read_text(encoding="utf-8", errors="replace")
-                    if "MANDALA_FC_BOOT_OK" in txt:
+                    if "MANDALA_FC_READY" in txt or "MANDALA_FC_BOOT_OK" in txt:
                         boot_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
                         break
                     if proc.poll() is not None:
@@ -199,7 +211,7 @@ def create_live_snapshot(fc_bin: Path, snap_dir: Path, rootfs: Path, initrd: Pat
                     time.sleep(0.01)
                 if boot_ms is None:
                     txt = log_out.read_text(encoding="utf-8", errors="replace")
-                    raise TimeoutError(f"guest did not emit MANDALA_FC_BOOT_OK within 15s; serial tail={txt[-400:]}")
+                    raise TimeoutError(f"guest did not emit MANDALA_FC_READY within 15s; serial tail={txt[-400:]}")
 
                 t_snap = time.perf_counter()
                 st, body = _fc_api(sock, "PATCH", "/vm", {"state": "Paused"})
