@@ -350,5 +350,112 @@ class TestRetentionSummary(unittest.TestCase):
         self.assertIn("Unknown tool", summary["error"])
 
 
+class TestGnosisPortal(unittest.TestCase):
+    def test_snapshot_discloses_missing_feeds_without_fabricating_zeros(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = dashboard.gnosis_portal_snapshot(
+                tmp,
+                gate_telemetry_path=os.path.join(tmp, "missing-gate.json"),
+                kekkai_stats_path=os.path.join(tmp, "missing-kekkai.json"),
+                models_dir=os.path.join(tmp, "missing-models"),
+                now=1000.0,
+            )
+            self.assertEqual(snap["schema"], "gnosis.portal.v1")
+            self.assertFalse(snap["lakshmi"]["feed_ok"])
+            self.assertFalse(snap["gate_lite"]["feed_ok"])
+            self.assertFalse(snap["kekkai"]["feed_ok"])
+            self.assertIsNone(snap["sidecar_summary"]["harmony_score"])
+            self.assertIsNone(snap["sidecar_summary"]["pre_command_denies"])
+            self.assertEqual(snap["sidecar_summary"]["stale_feeds"], ["lakshmi", "gate_lite", "kekkai"])
+
+    def test_snapshot_fuses_lakshmi_gate_lite_and_kekkai_organs_and_route_serves_it(self):
+        import http.server
+        import threading
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 2000.0
+            with open(os.path.join(tmp, "latest.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "written_at": now - 5.0,
+                        "snapshot": {"harmony_score": 0.84, "dims": {"stability": {"score": 0.96}}},
+                        "meta": {"policies": [], "actuation": {"armed": False}},
+                    },
+                    fh,
+                )
+            gate_file = os.path.join(tmp, "gate_lite.json")
+            with open(gate_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "schema": "gnosis.gate_lite.v1",
+                        "written_at": now - 3.0,
+                        "gate_id": "gate-lite-1",
+                        "runner": {
+                            "sandbox_class": "bwrap-landlock",
+                            "profile_id": "urn:mandala:runner-profile:bwrap-landlock-v1",
+                            "profile_status": "locally_qualified",
+                            "executable_digest": "sha256:96896e97",
+                        },
+                        "slots": {"active": 1},
+                        "counters": {
+                            "exec_allowed": 4,
+                            "exec_denied_pre_command": 2,
+                            "exec_denied_covert_egress": 1,
+                        },
+                        "last_execution": {"receipt_id": "rcpt-001", "exit_code": 0, "egress_enforced": True},
+                        "recent_denials": [{"rule": "covert_egress_host"}],
+                    },
+                    fh,
+                )
+            models_dir = os.path.join(tmp, "models")
+            os.mkdir(models_dir)
+            with open(os.path.join(models_dir, "huginn3_cua_school_v2.tm7b"), "wb") as fh:
+                fh.write(b"0" * 1024)
+
+            snap = dashboard.gnosis_portal_snapshot(
+                tmp,
+                gate_telemetry_path=gate_file,
+                kekkai_stats_path=os.path.join(tmp, "missing-kekkai.json"),
+                models_dir=models_dir,
+                now=now,
+            )
+            self.assertTrue(snap["lakshmi"]["feed_ok"])
+            self.assertFalse(snap["lakshmi"]["stale"])
+            self.assertTrue(snap["gate_lite"]["feed_ok"])
+            self.assertFalse(snap["gate_lite"]["stale"])
+            self.assertEqual(snap["sidecar_summary"]["harmony_score"], 0.84)
+            self.assertEqual(snap["sidecar_summary"]["sandbox_class"], "bwrap-landlock")
+            self.assertEqual(snap["sidecar_summary"]["pre_command_denies"], 3)
+            self.assertEqual(snap["sidecar_summary"]["kekkai_organs_installed"], ["huginn-3-cua"])
+
+            handler = dashboard.build_api(
+                tmp,
+                "http://127.0.0.1:9",
+                "http://127.0.0.1:9",
+                "telemetry",
+                0.2,
+                gate_telemetry=gate_file,
+                kekkai_stats=os.path.join(tmp, "missing-kekkai.json"),
+                models_dir=models_dir,
+            )
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                payload = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/gnosis", timeout=3).read().decode()
+                )
+                self.assertEqual(payload["schema"], "gnosis.portal.v1")
+                self.assertEqual(payload["sidecar_summary"]["sandbox_class"], "bwrap-landlock")
+                self.assertEqual(payload["sidecar_summary"]["pre_command_denies"], 3)
+                page = urllib.request.urlopen(f"http://127.0.0.1:{port}/mandala", timeout=3).read().decode()
+                self.assertIn("/api/gnosis", page)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

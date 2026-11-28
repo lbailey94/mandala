@@ -153,6 +153,8 @@
     <h2>Dimensions</h2>
     <div id="rows"></div>
     <div class="detail" id="detail">select a ring for its explanation and latest decision record.</div>
+    <h2 style="margin-top:14px">Gnosis Gate &amp; Kekkai</h2>
+    <div class="detail" id="gnosis-card">probing confinement &amp; provenance mirror…</div>
   </section>
 </main>
 
@@ -536,6 +538,55 @@ function updateBeat(record) {
   }
   state.lastTs = record.ts;
 }
+function renderGnosis(g) {
+  const card = el("gnosis-card");
+  if (!card) return;
+  if (!g || g.schema !== "gnosis.portal.v1") {
+    card.innerHTML = `<span class="empty">gnosis portal feed unavailable</span>`;
+    return;
+  }
+  const gl = g.gate_lite || {};
+  const kk = g.kekkai || {};
+  const lines = [];
+  if (gl.feed_ok) {
+    const r = gl.runner || {};
+    const c = gl.counters || {};
+    const digest = r.executable_digest ? String(r.executable_digest).slice(0, 19) + "…" : "unpinned";
+    const denies = Number(c.exec_denied_pre_command || 0) + Number(c.exec_denied_covert_egress || 0);
+    lines.push(
+      `<b>gate-lite</b> ${r.sandbox_class || "unknown"} · ${r.profile_status || "?"}` +
+      ` · <span class="empty">${digest}</span>`
+    );
+    lines.push(
+      `<div class="rec">exec allow <b>${Number(c.exec_allowed || 0)}</b> · ` +
+      `policy denies <b>${denies}</b> · ` +
+      `stale ${gl.stale ? "yes" : "no"}</div>`
+    );
+    if (gl.last_execution && gl.last_execution.receipt_id) {
+      lines.push(
+        `<div class="rec">last receipt <b>${String(gl.last_execution.receipt_id).slice(0, 16)}</b> · ` +
+        `exit ${gl.last_execution.exit_code} · egress_enforced ${gl.last_execution.egress_enforced}</div>`
+      );
+    }
+  } else {
+    lines.push(`<div class="empty">gate-lite mirror: not connected (${gl.error || "absent"})</div>`);
+  }
+  const organs = (kk.organs_installed || []).map((o) => o.id).join(", ");
+  lines.push(
+    `<div class="rec"><b>kekkai organs</b> ${organs || "none detected"}` +
+    (kk.feed_ok ? ` · allow ${kk.allow_count ?? 0} / veto ${kk.veto_count ?? 0}` : " · stats mirror idle") +
+    `</div>`
+  );
+  card.innerHTML = lines.join("");
+}
+async function refreshGnosis() {
+  try {
+    const r = await fetch("/api/gnosis", {cache:"no-store"});
+    renderGnosis(await r.json());
+  } catch (e) {
+    renderGnosis(null);
+  }
+}
 async function refresh() {
   try {
     const r = await fetch("/api/live", {cache:"no-store"});
@@ -545,6 +596,7 @@ async function refresh() {
     el("state-pill").className = "pill bad";
     el("state-pill").innerHTML = `<span class="dot"></span>mirror unavailable`;
   }
+  refreshGnosis();
 }
 function intervalMs() { return state.ambient ? 30000 : 2000; }
 function schedule() {

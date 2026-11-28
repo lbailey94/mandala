@@ -69,6 +69,38 @@ _SHELL_BASENAMES = frozenset({"sh", "bash", "dash", "zsh", "ash"})
 _WRITE_CMD_BASENAMES = frozenset(
     {"rm", "rmdir", "mv", "cp", "touch", "mkdir", "chmod", "chown", "tee", "truncate", "install", "ln"}
 )
+DEFAULT_SIDECHANNEL_PROGRAMS: frozenset[str] = frozenset(
+    {"perf", "strace", "ltrace", "gdb", "lldb", "rdmsr", "wrmsr", "bpftrace", "bpftool"}
+)
+DEFAULT_SIDECHANNEL_PROBES: tuple[str, ...] = (
+    "/proc/sys/kernel/perf_event_paranoid",
+    "/proc/sys/kernel/kptr_restrict",
+    "/sys/devices/system/cpu/smt",
+    "/sys/devices/system/cpu/smt/*",
+    "/sys/devices/system/cpu/vulnerabilities",
+    "/sys/devices/system/cpu/vulnerabilities/*",
+    "/sys/kernel/debug",
+    "/sys/kernel/debug/*",
+    "/sys/fs/bpf",
+    "/sys/fs/bpf/*",
+    "/dev/cpu/*/msr",
+    "/dev/mem",
+    "/dev/kmem",
+)
+DEFAULT_COVERT_SCRATCHPAD_HOSTS: tuple[str, ...] = (
+    "web.archive.org",
+    "archive.today",
+    "archive.ph",
+    "archive.is",
+    "urlscan.io",
+    "pastebin.com",
+    "hastebin.com",
+    "0x0.st",
+    "transfer.sh",
+    "dpaste.org",
+    "ix.io",
+    "termbin.com",
+)
 _REDIR_TOKEN_RE = re.compile(r"^(?:\d*>>?|\&>|&>>)(.*)$")
 _INLINE_REDIR_RE = re.compile(r"(?:\d*>>?|\&>|&>>)\s*([^\s;&|]+)")
 _SHELL_SEP_RE = re.compile(r"(?:&&|\|\||[;|&])")
@@ -160,7 +192,14 @@ def validate_policy(policy: Any) -> dict[str, Any]:
         raise ValueError("policy 'mode' must be 'default' or 'strict'")
     block_credentials = policy.get("block_credentials", True)
     allow_tmp = policy.get("allow_tmp", True)
-    if not isinstance(block_credentials, bool) or not isinstance(allow_tmp, bool):
+    block_sidechannel_probes = policy.get("block_sidechannel_probes", mode == "strict")
+    block_covert_egress = policy.get("block_covert_egress", mode == "strict")
+    if (
+        not isinstance(block_credentials, bool)
+        or not isinstance(allow_tmp, bool)
+        or not isinstance(block_sidechannel_probes, bool)
+        or not isinstance(block_covert_egress, bool)
+    ):
         raise ValueError("policy boolean flags must be booleans")
 
     normalized: dict[str, Any] = {
@@ -168,14 +207,49 @@ def validate_policy(policy: Any) -> dict[str, Any]:
         "block_credentials": block_credentials,
         "allow_tmp": allow_tmp,
     }
-    for key in ("deny_programs", "deny_patterns", "allow_patterns"):
+    if block_sidechannel_probes or "block_sidechannel_probes" in policy:
+        normalized["block_sidechannel_probes"] = block_sidechannel_probes
+    if block_covert_egress or "block_covert_egress" in policy:
+        normalized["block_covert_egress"] = block_covert_egress
+    for key in ("deny_programs", "deny_patterns", "allow_patterns", "deny_egress_hosts"):
         raw_list = policy.get(key, [])
         if not isinstance(raw_list, list) or any(
             not isinstance(item, str) or not item or "\x00" in item for item in raw_list
         ):
             raise ValueError(f"policy '{key}' must be a list of non-empty strings")
-        normalized[key] = list(raw_list)
+        if key != "deny_egress_hosts" or raw_list or key in policy:
+            normalized[key] = list(raw_list)
     return normalized
+
+
+def _extract_host_from_destination(dest: str) -> str:
+    raw = str(dest or "").strip().lower()
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    raw = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if raw.startswith("[") and "]" in raw:
+        return raw[1 : raw.index("]")]
+    return raw.split(":", 1)[0].rstrip(".")
+
+
+def check_covert_egress_destinations(
+    destinations: list[str] | tuple[str, ...],
+    *,
+    deny_hosts: tuple[str, ...] | list[str] = DEFAULT_COVERT_SCRATCHPAD_HOSTS,
+    allow_patterns: list[str] | tuple[str, ...] = (),
+) -> str | None:
+    """Return the first covert public-scratchpad destination host matched, or None."""
+    blocked = tuple(h.strip().lower().rstrip(".") for h in deny_hosts if h and h.strip())
+    for dest in destinations or ():
+        if allow_patterns and _matches_any(str(dest), allow_patterns) is not None:
+            continue
+        host = _extract_host_from_destination(dest)
+        if not host:
+            continue
+        for bad in blocked:
+            if host == bad or host.endswith("." + bad):
+                return host
+    return None
 
 
 def policy_digest(policy: dict[str, Any]) -> str:
@@ -431,6 +505,9 @@ def evaluate_pre_command(
     allow_patterns = norm_policy["allow_patterns"]
     block_credentials = norm_policy["block_credentials"]
     allow_tmp = norm_policy["allow_tmp"]
+    block_sidechannel_probes = bool(norm_policy.get("block_sidechannel_probes", mode == "strict"))
+    block_covert_egress = bool(norm_policy.get("block_covert_egress", mode == "strict"))
+    deny_egress_hosts = list(norm_policy.get("deny_egress_hosts", []))
 
     program, tokens, write_targets, raw_scripts = extract_command_tokens(plan)
     prog_base = posixpath.basename(program)
@@ -446,6 +523,28 @@ def evaluate_pre_command(
                 f"pre-command policy denied program {program!r} (matched {denied!r})",
             )
 
+    # 1b. Side-channel & microarchitectural probe defense (OpenAI / SideChannelLab)
+    if block_sidechannel_probes:
+        checks_run += 1
+        if prog_base in DEFAULT_SIDECHANNEL_PROGRAMS and not (
+            allow_patterns and _matches_any(program, allow_patterns) is not None
+        ):
+            _deny(
+                "sidechannel_probe",
+                program,
+                f"pre-command policy denied side-channel/tracing program {program!r}",
+            )
+        for tok in tokens:
+            if allow_patterns and _matches_any(tok, allow_patterns) is not None:
+                continue
+            matched = _matches_any(tok, DEFAULT_SIDECHANNEL_PROBES)
+            if matched is not None:
+                _deny(
+                    "sidechannel_probe",
+                    tok,
+                    f"pre-command policy blocked side-channel probe path {tok!r} (glob {matched!r})",
+                )
+
     # 2. Explicit token pattern denylist
     checks_run += 1
     if deny_patterns:
@@ -457,6 +556,43 @@ def evaluate_pre_command(
                     tok,
                     f"pre-command policy denied argument {tok!r} (matched {matched!r})",
                 )
+
+    # 2b. Covert public-scratchpad egress defense (Wayback/pastebin/urlscan)
+    if block_covert_egress:
+        checks_run += 1
+        all_covert_hosts = tuple(DEFAULT_COVERT_SCRATCHPAD_HOSTS) + tuple(deny_egress_hosts)
+        declared_egress: list[str] = []
+        raw_declared = plan.get("declared")
+        if isinstance(raw_declared, list):
+            declared_egress.extend(str(d) for d in raw_declared if isinstance(d, str))
+        raw_egress = plan.get("egress")
+        if isinstance(raw_egress, list):
+            for entry in raw_egress:
+                if isinstance(entry, str):
+                    declared_egress.append(entry)
+                elif isinstance(entry, dict) and isinstance(entry.get("destination"), str):
+                    declared_egress.append(entry["destination"])
+        bad_dest = check_covert_egress_destinations(
+            declared_egress, deny_hosts=all_covert_hosts, allow_patterns=allow_patterns
+        )
+        if bad_dest is not None:
+            _deny(
+                "covert_egress_host",
+                bad_dest,
+                f"pre-command policy blocked covert public-scratchpad egress destination {bad_dest!r}",
+            )
+        for tok in [*tokens, *raw_scripts]:
+            if allow_patterns and _matches_any(tok, allow_patterns) is not None:
+                continue
+            low = tok.lower()
+            for host in all_covert_hosts:
+                h = host.strip().lower().rstrip(".")
+                if h and re.search(rf"(?:^|[^a-z0-9.-]){re.escape(h)}(?:$|[^a-z0-9.-])", low):
+                    _deny(
+                        "covert_egress_host",
+                        h,
+                        f"pre-command policy blocked covert public-scratchpad host {h!r} in command arguments",
+                    )
 
     # 3. Credential / secret path protection
     checks_run += 1

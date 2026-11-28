@@ -20,8 +20,10 @@ from pathlib import Path
 
 from . import trace_guard
 from .errors import PreflightError
+from .gnosis import GnosisTelemetry
 from .pre_command import (
     PolicyError,
+    check_covert_egress_destinations,
     evaluate_pre_command,
     policy_digest,
     validate_policy,
@@ -60,12 +62,18 @@ PROFILE_EGRESS_SIDECAR_SHA256 = {
     "mandala-egress-proxy.py": "sha256:63400f0d98fc07ff29f5ef218ae6de4d72bed8e040e12bc21785e9af3dbf9d00",
     "mandala-fetch.py": "sha256:d1ce7db2a926d80174319582e047f87d1f65672d4f22661dfd71b13f404bfb33",
 }
+PROFILE_DIALOUT_WORKER_SHA256 = "sha256:034b4bb9cf5543e2e08d03056099e84c044160d941027f6265e85b69459d490c"
+PROFILE_AUX_SERVICE_SHA256 = {
+    **PROFILE_EGRESS_SIDECAR_SHA256,
+    "mandala-dialout-worker.py": PROFILE_DIALOUT_WORKER_SHA256,
+}
+_CPUSET_RE = re.compile(r"^[0-9]+(?:[-,][0-9]+)*$")
 PROFILE_BWRAP_SHA256 = "sha256:e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71"
 PROFILE_JQ_SHA256 = "sha256:59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566"
 PROFILE_ID_LANDLOCK = "urn:mandala:runner-profile:landlock-wm-v1"
 PROFILE_WRAPPER_LANDLOCK_SHA256 = "sha256:5ab3e88b48b29de63ba891417800a751ae45152209d4ae6bb12696c8f926b8b8"
 PROFILE_ID_LANDLOCK_DIRECT = "urn:mandala:runner-profile:landlock-wm-direct-v1"
-PROFILE_WM_SANDBOX_SHA256 = "sha256:1d05bdea4652df9f5ef0cfff95421686c90e6ddeb26f4d600326df210625a549"
+PROFILE_WM_SANDBOX_SHA256 = "sha256:e5d26d557efb99e035858289f8520dcbbf2edf99282721f2a485d85f987a1595"
 PROFILE_ID_BWRAP_LANDLOCK = "urn:mandala:runner-profile:bwrap-landlock-v1"
 PROFILE_WRAPPER_BWRAP_LANDLOCK_SHA256 = "sha256:96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841"
 PROFILE_ID_FC = "urn:mandala:runner-profile:firecracker-snap-v1"
@@ -112,6 +120,40 @@ class PassError(PermissionError):
 
 def rfc3339(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def verify_aux_service_digests(
+    tools_dir: str | Path | None = None,
+    *,
+    expected: dict[str, str] | None = None,
+    strict: bool = False,
+) -> dict:
+    """Verify SHA-256 digests of reviewed auxiliary services (proxy, fetch, dial-out)."""
+    root = Path(tools_dir) if tools_dir is not None else (Path(__file__).resolve().parents[1] / "tools")
+    pins = dict(PROFILE_AUX_SERVICE_SHA256 if expected is None else expected)
+    observed: dict[str, str | None] = {}
+    mismatches: list[dict] = []
+    for name, want in pins.items():
+        path = root / name
+        if not path.is_file():
+            observed[name] = None
+            mismatches.append({"file": name, "expected": want, "found": "missing"})
+            continue
+        got = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        observed[name] = got
+        if got != want:
+            mismatches.append({"file": name, "expected": want, "found": got})
+    report = {"ok": len(mismatches) == 0, "observed": observed, "mismatches": mismatches}
+    if strict and mismatches:
+        first = mismatches[0]
+        raise RunnerProfileError(
+            f"auxiliary service digest mismatch: {first['file']}",
+            code="aux_service_digest_mismatch",
+            expected=first["expected"],
+            found=first["found"],
+            action="restore the reviewed auxiliary service script or update its pinned qualification record",
+        )
+    return report
 
 
 def tree_hash(root: Path) -> str:
@@ -809,7 +851,28 @@ class FirecrackerSnapRunner(SandboxRunner):
         expected_image_digests: dict[str, str] | None = None,
         expected_firecracker_sha256: str | None = None,
         sandbox_class: str | None = "microvm-fc",
+        cpuset: str | None = None,
+        smt_isolated: bool = False,
     ):
+        if cpuset is not None:
+            cpuset = str(cpuset).strip()
+            if not cpuset or not _CPUSET_RE.fullmatch(cpuset):
+                raise RunnerProfileError(
+                    f"invalid Firecracker cpuset specification: {cpuset!r}",
+                    code="invalid_cpuset",
+                    expected="numeric CPU list/range such as '2-3' or '4,5'",
+                    found=cpuset,
+                    action="supply a valid Linux cpuset mask for isolated microVM execution",
+                )
+        if not isinstance(smt_isolated, bool):
+            raise RunnerProfileError(
+                "smt_isolated must be a boolean",
+                code="invalid_smt_isolated",
+                expected="bool",
+                found=type(smt_isolated).__name__,
+            )
+        self._cpuset = cpuset
+        self._smt_isolated = smt_isolated
         super().__init__(runner_path, sandbox_class=sandbox_class)
         self._fc_snapshot_dir = (
             str(Path(snapshot_dir).expanduser()) if snapshot_dir else os.environ.get("MANDALA_FC_SNAPSHOT_DIR")
@@ -889,14 +952,26 @@ class FirecrackerSnapRunner(SandboxRunner):
         observed = self._vm_image_digests()
         return observed is not None and observed == self._expected_image_digests
 
+    def side_channel_posture(self) -> dict | None:
+        if self._cpuset is None and not self._smt_isolated:
+            return None
+        return {
+            "cpuset": self._cpuset,
+            "smt_isolated": self._smt_isolated,
+        }
+
     def vm_image_metadata(self) -> dict | None:
         observed = self._vm_image_digests()
         if observed is None:
             return None
-        return {
+        meta = {
             "snapshot_dir_name": Path(self._fc_snapshot_dir).name if self._fc_snapshot_dir else "unknown",
             "artifacts": observed,
         }
+        posture = self.side_channel_posture()
+        if posture is not None:
+            meta["side_channel_posture"] = posture
+        return meta
 
     def _require_profile(self) -> None:
         super()._require_profile()
@@ -939,6 +1014,9 @@ class FirecrackerSnapRunner(SandboxRunner):
             "argv": self._argv(plan)[1:],
             "vm_image": self._vm_image_digests() or {},
         }
+        posture = self.side_channel_posture()
+        if posture is not None:
+            invocation["side_channel_posture"] = posture
         return {
             "profile_id": self.profile_id,
             "executable_digest": self.runner_digest,
@@ -951,6 +1029,10 @@ class FirecrackerSnapRunner(SandboxRunner):
             fc_env["MANDALA_FC_SNAPSHOT_DIR"] = self._fc_snapshot_dir
         if self._fc_bin:
             fc_env["MANDALA_FC_BIN"] = self._fc_bin
+        if self._cpuset:
+            fc_env["MANDALA_FC_CPUSET"] = self._cpuset
+        if self._smt_isolated:
+            fc_env["MANDALA_FC_SMT_ISOLATED"] = "1"
         return super()._popen(slot, plan, env=fc_env)
 
 
@@ -1103,6 +1185,7 @@ class Orchestrator:
         gate_key=None,
         gate_did: str | None = None,
         runner=None,
+        gnosis_path: str | Path | None = None,
     ):
         if RECEIPT_IMPORT_ERROR is not None:
             raise PreflightError(
@@ -1154,6 +1237,8 @@ class Orchestrator:
         self.workspaces_dir.mkdir(exist_ok=True)
         self.snapshots_dir = self.state_dir / "snapshots"
         self.snapshots_dir.mkdir(exist_ok=True)
+        self.quarantine_dir = self.state_dir / "quarantine"
+        self.quarantine_dir.mkdir(exist_ok=True)
         self.registry = Registry(self.state_dir / "registry.db")
 
         key_path = self.state_dir / "gate.key"
@@ -1174,6 +1259,37 @@ class Orchestrator:
         self.policy_version = POLICY_VERSION
         self._chains: dict[str, TaskChain] = {}
         self._last_exec: dict[str, ExecResult] = {}
+        self.gnosis = GnosisTelemetry(
+            self.state_dir / "gnosis_gate.json",
+            gate_id=self.gate_id,
+            gate_did=self.gate_did,
+            policy_version=self.policy_version,
+            receipt_spec=RECEIPT_SPEC,
+            mirror_path=gnosis_path,
+        )
+
+    def _slot_counts(self) -> dict[str, int]:
+        counts = {
+            "total": 0,
+            "placed": 0,
+            "active": 0,
+            "frozen": 0,
+            "terminated": 0,
+            "expired": 0,
+            "denied": 0,
+            "receipt_incomplete": 0,
+        }
+        for s in self.registry.all_slots():
+            counts["total"] += 1
+            st = str(s.get("state") or "")
+            if st in counts:
+                counts[st] += 1
+        return counts
+
+    def gnosis_snapshot(self, *, flush: bool = False) -> dict:
+        if flush:
+            return self.gnosis.flush(runner=self.runner, slot_counts=self._slot_counts())
+        return self.gnosis.snapshot(runner=self.runner, slot_counts=self._slot_counts())
 
     # -- registry helpers -------------------------------------------------
     def add_tenant(self, tenant_id: str, agents: list[str], **kwargs) -> dict:
@@ -1602,6 +1718,7 @@ class Orchestrator:
         }
         if cache_key:
             self.registry.remember(cache_key, {"request": request, "result": result})
+        self.gnosis.record_pass(runner=self.runner, slot_counts=self._slot_counts())
         return result
 
     def _authorized_slot(self, tenant_id: str, slot_id: str) -> dict:
@@ -1685,6 +1802,84 @@ class Orchestrator:
             "trace_sha256": digest,
         }
 
+    def _capture_git_checkpoint(self, slot_id: str, tag: str) -> dict:
+        """Capture an internal bare-repo git checkpoint for Vishnu auto-rollback."""
+        workspace = self.workspaces_dir / slot_id
+        workspace.mkdir(parents=True, exist_ok=True)
+        archive_dir = self.snapshots_dir / slot_id
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        bare_repo = archive_dir / "workspace.git"
+        if not bare_repo.exists():
+            subprocess.run(
+                ["git", "init", "--bare", str(bare_repo)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        baseline_hash = tree_hash(workspace)
+        with tempfile.TemporaryDirectory(prefix="mandala-git-chk-") as idx_dir:
+            git_env = self._git_env(bare_repo, workspace, Path(idx_dir) / "index")
+            subprocess.run(["git", "add", "-A"], env=git_env, check=True, capture_output=True, text=True)
+            tree_id = subprocess.check_output(["git", "write-tree"], env=git_env, text=True).strip()
+            commit_sha = subprocess.check_output(
+                ["git", "commit-tree", tree_id, "-m", f"mandala checkpoint {tag}"],
+                env=git_env,
+                text=True,
+            ).strip()
+            subprocess.run(
+                ["git", "update-ref", f"refs/mandala/{tag}", commit_sha],
+                env=git_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        return {
+            "repo": bare_repo,
+            "commit_sha": commit_sha,
+            "baseline_hash": baseline_hash,
+        }
+
+    def _vishnu_quarantine_and_restore(self, slot_id: str, generation: int, checkpoint: dict, reason: str) -> dict:
+        """Quarantine dirty workspace on Metsu and deterministically restore pre-exec git baseline."""
+        workspace = self.workspaces_dir / slot_id
+        q_dir = self.quarantine_dir / f"{slot_id}-gen{generation}"
+        if q_dir.exists():
+            shutil.rmtree(q_dir)
+        shutil.copytree(workspace, q_dir)
+        quarantine_hash = tree_hash(q_dir)
+
+        for entry in list(workspace.iterdir()):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+
+        bare_repo = Path(checkpoint["repo"])
+        commit_sha = checkpoint["commit_sha"]
+        has_entries = bool(
+            subprocess.check_output(
+                ["git", "ls-tree", commit_sha],
+                env={"GIT_DIR": str(bare_repo)},
+            ).strip()
+        )
+        if has_entries:
+            archive_bytes = subprocess.check_output(
+                ["git", "archive", "--format=tar", commit_sha],
+                env={"GIT_DIR": str(bare_repo)},
+            )
+            with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tar:
+                _safe_extract(tar, workspace)
+        restored_hash = tree_hash(workspace)
+        return {
+            "triggered": True,
+            "reason": reason,
+            "baseline_hash": checkpoint["baseline_hash"],
+            "quarantine_hash": quarantine_hash,
+            "quarantine_slot": q_dir.name,
+            "restored_hash": restored_hash,
+            "integrity_ok": restored_hash == checkpoint["baseline_hash"],
+        }
+
     def exec_(
         self,
         tenant_id: str,
@@ -1694,6 +1889,7 @@ class Orchestrator:
         token: str | None = None,
         agent_id: str | None = None,
         trace_path: str | None = None,
+        auto_rollback: bool = False,
     ) -> dict:
         # Authorization precedes the idempotency cache on every path: a cached
         # result is only returned to a caller that passes the tenant check and
@@ -1725,12 +1921,21 @@ class Orchestrator:
         pre_cmd_result = None
         if slot_vfs is not None or slot_policy is not None:
             plan = parse_payload(payload_ref)
-            pre_cmd_result = evaluate_pre_command(
-                plan,
-                workspace=str(self.workspaces_dir / slot_id),
-                vfs=slot_vfs,
-                policy=slot_policy,
-            )
+            try:
+                pre_cmd_result = evaluate_pre_command(
+                    plan,
+                    workspace=str(self.workspaces_dir / slot_id),
+                    vfs=slot_vfs,
+                    policy=slot_policy,
+                )
+            except PolicyError as exc:
+                self.gnosis.record_denial(
+                    rule=exc.rule,
+                    scope=exc.trace_step.get("scope"),
+                    runner=self.runner,
+                    slot_counts=self._slot_counts(),
+                )
+                raise
         previous_state = slot["state"]
         jti = self._consume_exec_jti(claims, slot_id)
 
@@ -1790,6 +1995,11 @@ class Orchestrator:
 
         run_slot = dict(slot)
         run_slot["workspace"] = str(self.workspaces_dir / slot_id)
+        vishnu_checkpoint = (
+            self._capture_git_checkpoint(slot_id, f"pre-gen{generation}")
+            if auto_rollback
+            else None
+        )
         try:
             # Planning can reject malformed payloads before a process exists;
             # use the same reservation/token cleanup as runner pre-start errors.
@@ -1808,6 +2018,24 @@ class Orchestrator:
         self._run_path(slot_id).unlink(missing_ok=True)
 
         trace_guard_result = self._trace_guard(trace_path) if trace_path else None
+        vishnu_rebirth = None
+        if vishnu_checkpoint is not None:
+            metsu_reason = None
+            if result.killed_by:
+                metsu_reason = f"quota:{result.killed_by}"
+            elif trace_guard_result is not None and not trace_guard_result.get("ok"):
+                metsu_reason = "trace_guard_violation"
+            elif result.exit_code != 0:
+                metsu_reason = f"exit_code:{result.exit_code}"
+            if metsu_reason is not None:
+                vishnu_rebirth = self._vishnu_quarantine_and_restore(
+                    slot_id, generation, vishnu_checkpoint, metsu_reason
+                )
+            else:
+                vishnu_rebirth = {
+                    "triggered": False,
+                    "baseline_hash": vishnu_checkpoint["baseline_hash"],
+                }
         egress_evidence_incomplete = any(
             entry.get("evidence_error") for entry in (result.egress or [])
         )
@@ -1892,6 +2120,8 @@ class Orchestrator:
             response["pre_command"] = pre_cmd_result
         if trace_guard_result is not None:
             response["trace_guard"] = trace_guard_result
+        if vishnu_rebirth is not None:
+            response["vishnu_rebirth"] = vishnu_rebirth
 
         termination = None
         final_state = "terminated"
@@ -1945,6 +2175,26 @@ class Orchestrator:
             self.registry.remember(
                 cache_key, {"request": {"payload_ref": payload_ref}, "result": response}
             )
+        egress_entries = execution_body.get("egress") or []
+        egress_enforced = all(bool(e.get("enforced", False)) for e in egress_entries) if egress_entries else True
+        self.gnosis.record_exec(
+            slot_id=slot_id,
+            exit_code=result.exit_code,
+            sandbox_class=sandbox_cls,
+            egress_enforced=egress_enforced,
+            egress_evidence_complete=not egress_evidence_incomplete,
+            receipt_id=execution["receipt_id"],
+            pre_command_allowed=(
+                bool(pre_cmd_result.get("allowed"))
+                if pre_cmd_result is not None and pre_cmd_result.get("mode") != "legacy"
+                else None
+            ),
+            trace_guard_ok=(
+                bool(trace_guard_result.get("ok")) if trace_guard_result is not None else None
+            ),
+            runner=self.runner,
+            slot_counts=self._slot_counts(),
+        )
         return response
 
     def settle(
@@ -2030,6 +2280,7 @@ class Orchestrator:
             self._termination_body(reserved, reason, kill_signal=kill_signal),
         )
         self.registry.cas_slot(slot_id, (TERMINATING_STATE,), {"state": "terminated"})
+        self.gnosis.flush(runner=self.runner, slot_counts=self._slot_counts())
         return {"slot_id": slot_id, "task_id": self.task_id_for(slot_id), "receipt_id": receipt["receipt_id"]}
 
     def kill(self, tenant_id: str, slot_id: str, signal_name: str = "SIGTERM", wait_s: float = 5.0) -> dict:

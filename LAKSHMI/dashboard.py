@@ -15,6 +15,9 @@ Serves a static page and a tiny JSON API on 127.0.0.1 (default :3109):
                       (explicit feed_ok so empty is not confused with down)
     GET /api/bridge   Yama bridge strip: last window counts, feed
                       reachability, newest sandbox/shadow records
+    GET /api/gnosis   unified read-only Gnosis Portal snapshot (`gnosis.portal.v1`)
+                      combining Lakshmi, gate-lite runner/receipt telemetry, and
+                      installed Kekkai organ status (explicit feed_ok/stale)
     GET /api/healthz  this server + WM link state
 
 No dependencies and no writes: the sampler owns the mirror files, WM owns the
@@ -37,6 +40,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 STATE_DEFAULT = os.path.expanduser("~/.local/share/lakshmi")
+GATE_TELEMETRY_DEFAULT = os.path.expanduser(
+    os.environ.get("MANDALA_GNOSIS_GATE_PATH", "~/.local/share/mandala/gate_lite_telemetry.json")
+)
+KEKKAI_STATS_DEFAULT = os.path.expanduser(
+    os.environ.get("MANDALA_KEKKAI_STATS_PATH", "~/.local/share/mandala/kekkai_stats.json")
+)
+MODELS_DIR_DEFAULT = os.path.expanduser(
+    os.environ.get("WM_MODELS_DIR", "~/.local/share/whitemagic/models")
+)
+GNOSIS_PORTAL_SCHEMA = "gnosis.portal.v1"
+KEKKAI_KNOWN_ORGANS = (
+    ("huginn-3-cua", "huginn3_cua_school_v2.tm7b"),
+    ("huginn-3", "huginn3_school_v4.tm7b"),
+    ("muninn-6", "muninn6_school_v4.tm7b"),
+    ("valkyrie-m3", "valkyrie_m3_1B_school_v40_s3.tm7b"),
+)
 PAGE_NAME = "dashboard.html"
 LIVE_STALE_SECONDS = 90.0  # mirror older than this is disclosed as stalled
 BRIDGE_METRICS = ("sandbox_unconfined", "sandbox_degraded", "tetragon_shadow")
@@ -551,7 +570,198 @@ def bridge_snapshot(
     }
 
 
-def build_api(state_dir: str, wm: str, galaxy_wm: str, galaxy: str, wm_timeout: float) -> dict:
+def _read_json_file(path: str | None) -> tuple[dict | None, str | None]:
+    if not path:
+        return None, "unconfigured"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        return None, exc.strerror or str(exc)
+    except ValueError as exc:
+        return None, f"invalid json: {exc}"
+    if not isinstance(data, dict):
+        return None, "expected JSON object"
+    return data, None
+
+
+def _probe_kekkai_organs(models_dir: str | None) -> list[dict]:
+    if not models_dir or not os.path.isdir(models_dir):
+        return []
+    found = []
+    for organ_id, filename in KEKKAI_KNOWN_ORGANS:
+        full = os.path.join(models_dir, filename)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        found.append(
+            {
+                "id": organ_id,
+                "filename": filename,
+                "size_mb": round(st.st_size / (1024 * 1024), 1),
+            }
+        )
+    return found
+
+
+def gnosis_portal_snapshot(
+    state_dir: str,
+    gate_telemetry_path: str | None = None,
+    kekkai_stats_path: str | None = None,
+    models_dir: str | None = None,
+    now: float | None = None,
+) -> dict:
+    """Assemble read-only `gnosis.portal.v1` snapshot across Lakshmi, gate-lite, and Kekkai.
+
+    Missing or unreadable mirrors are disclosed explicitly (`feed_ok: false`);
+    no metric is ever fabricated.
+    """
+    now_ts = time.time() if now is None else now
+    generated_at = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. Lakshmi mirror
+    latest_path = os.path.join(state_dir, "latest.json")
+    raw_lakshmi, lakshmi_err = _read_json_file(latest_path)
+    if raw_lakshmi is not None:
+        annotated = annotate_live(raw_lakshmi, now=now_ts)
+        snap = annotated.get("snapshot") if isinstance(annotated.get("snapshot"), dict) else {}
+        meta = annotated.get("meta") if isinstance(annotated.get("meta"), dict) else {}
+        lakshmi_block = {
+            "feed_ok": True,
+            "error": None,
+            "stale": bool(annotated.get("stale", True)),
+            "age_seconds": annotated.get("age_seconds"),
+            "harmony_score": snap.get("harmony_score"),
+            "dims": snap.get("dims") or {},
+            "policies": meta.get("policies") or [],
+            "actuation": meta.get("actuation"),
+        }
+    else:
+        lakshmi_block = {
+            "feed_ok": False,
+            "error": lakshmi_err,
+            "stale": True,
+            "age_seconds": None,
+            "harmony_score": None,
+            "dims": {},
+            "policies": [],
+            "actuation": None,
+        }
+
+    # 2. Gate-lite telemetry mirror
+    gate_path = GATE_TELEMETRY_DEFAULT if gate_telemetry_path is None else gate_telemetry_path
+    raw_gate, gate_err = _read_json_file(gate_path)
+    if raw_gate is not None:
+        g_fresh = live_freshness(raw_gate, now=now_ts)
+        gate_block = {
+            "feed_ok": True,
+            "error": None,
+            "stale": bool(g_fresh.get("stale", True)),
+            "age_seconds": g_fresh.get("age_seconds"),
+            "schema": raw_gate.get("schema"),
+            "gate_id": raw_gate.get("gate_id"),
+            "gate_did": raw_gate.get("gate_did"),
+            "policy_version": raw_gate.get("policy_version"),
+            "receipt_spec": raw_gate.get("receipt_spec"),
+            "runner": raw_gate.get("runner") if isinstance(raw_gate.get("runner"), dict) else {},
+            "slots": raw_gate.get("slots") if isinstance(raw_gate.get("slots"), dict) else {},
+            "counters": raw_gate.get("counters") if isinstance(raw_gate.get("counters"), dict) else {},
+            "last_execution": raw_gate.get("last_execution"),
+            "recent_denials": raw_gate.get("recent_denials") if isinstance(raw_gate.get("recent_denials"), list) else [],
+        }
+    else:
+        gate_block = {
+            "feed_ok": False,
+            "error": gate_err,
+            "stale": True,
+            "age_seconds": None,
+            "schema": None,
+            "gate_id": None,
+            "gate_did": None,
+            "policy_version": None,
+            "receipt_spec": None,
+            "runner": {},
+            "slots": {},
+            "counters": {},
+            "last_execution": None,
+            "recent_denials": [],
+        }
+
+    # 3. Kekkai neural+deterministic stats & local Safe-Rust organ inventory
+    k_path = KEKKAI_STATS_DEFAULT if kekkai_stats_path is None else kekkai_stats_path
+    m_dir = MODELS_DIR_DEFAULT if models_dir is None else models_dir
+    raw_kekkai, kekkai_err = _read_json_file(k_path)
+    organs = _probe_kekkai_organs(m_dir)
+    if raw_kekkai is not None:
+        k_fresh = live_freshness(raw_kekkai, now=now_ts)
+        kekkai_block = {
+            "feed_ok": True,
+            "error": None,
+            "stale": bool(k_fresh.get("stale", True)),
+            "age_seconds": k_fresh.get("age_seconds"),
+            "allow_count": raw_kekkai.get("allow_count"),
+            "veto_count": raw_kekkai.get("veto_count"),
+            "p50_ms": raw_kekkai.get("p50_ms"),
+            "organs_installed": organs,
+        }
+    else:
+        kekkai_block = {
+            "feed_ok": False,
+            "error": kekkai_err,
+            "stale": True,
+            "age_seconds": None,
+            "allow_count": None,
+            "veto_count": None,
+            "p50_ms": None,
+            "organs_installed": organs,
+        }
+
+    # 4. Flat summary aligned with wm3-tui `SidecarBusSnapshot`
+    runner_info = gate_block["runner"]
+    counters = gate_block["counters"]
+    denies_total = (
+        int(counters.get("exec_denied_pre_command") or 0)
+        + int(counters.get("exec_denied_covert_egress") or 0)
+    )
+    stale_feeds = [
+        name
+        for name, blk in (
+            ("lakshmi", lakshmi_block),
+            ("gate_lite", gate_block),
+            ("kekkai", kekkai_block),
+        )
+        if not blk["feed_ok"] or blk["stale"]
+    ]
+    return {
+        "schema": GNOSIS_PORTAL_SCHEMA,
+        "generated_at": generated_at,
+        "lakshmi": lakshmi_block,
+        "gate_lite": gate_block,
+        "kekkai": kekkai_block,
+        "sidecar_summary": {
+            "harmony_score": lakshmi_block["harmony_score"],
+            "sandbox_class": runner_info.get("sandbox_class"),
+            "runner_profile_id": runner_info.get("profile_id"),
+            "runner_profile_status": runner_info.get("profile_status"),
+            "runner_digest": runner_info.get("executable_digest"),
+            "pre_command_denies": denies_total if gate_block["feed_ok"] else None,
+            "kekkai_organs_installed": [o["id"] for o in organs],
+            "stale_feeds": stale_feeds,
+        },
+    }
+
+
+def build_api(
+    state_dir: str,
+    wm: str,
+    galaxy_wm: str,
+    galaxy: str,
+    wm_timeout: float,
+    gate_telemetry: str | None = None,
+    kekkai_stats: str | None = None,
+    models_dir: str | None = None,
+) -> dict:
     class Handler(BaseHTTPRequestHandler):
         server_version = "lakshmi-dashboard/0.1"
 
@@ -681,6 +891,16 @@ def build_api(state_dir: str, wm: str, galaxy_wm: str, galaxy: str, wm_timeout: 
                     )
                 )
                 return
+            if parsed.path == "/api/gnosis":
+                self._json(
+                    gnosis_portal_snapshot(
+                        state_dir,
+                        gate_telemetry_path=gate_telemetry,
+                        kekkai_stats_path=kekkai_stats,
+                        models_dir=models_dir,
+                    )
+                )
+                return
             if parsed.path == "/api/healthz":
                 self._json({"server": "ok", "wm": wm_alive(wm)})
                 return
@@ -702,6 +922,21 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     ap.add_argument("--galaxy", default="telemetry", help="telemetry galaxy name")
     ap.add_argument("--wm-timeout", type=float, default=2.5, help="WM request timeout (seconds)")
+    ap.add_argument(
+        "--gate-telemetry",
+        default=GATE_TELEMETRY_DEFAULT,
+        help="read-only gate-lite gnosis telemetry JSON mirror",
+    )
+    ap.add_argument(
+        "--kekkai-stats",
+        default=KEKKAI_STATS_DEFAULT,
+        help="optional read-only Kekkai neural gate stats JSON mirror",
+    )
+    ap.add_argument(
+        "--models-dir",
+        default=MODELS_DIR_DEFAULT,
+        help="directory probed read-only for installed local Kekkai .tm7b organs",
+    )
     return ap.parse_args(argv)
 
 
@@ -711,7 +946,16 @@ def main() -> int:
     galaxy_wm = args.galaxy_wm or args.wm
     server = ThreadingHTTPServer(
         (args.bind, args.port),
-        build_api(args.state_dir, args.wm, galaxy_wm, args.galaxy, args.wm_timeout),
+        build_api(
+            args.state_dir,
+            args.wm,
+            galaxy_wm,
+            args.galaxy,
+            args.wm_timeout,
+            gate_telemetry=args.gate_telemetry,
+            kekkai_stats=args.kekkai_stats,
+            models_dir=args.models_dir,
+        ),
     )
     print(
         f"lakshmi-dashboard on http://{args.bind}:{args.port} "

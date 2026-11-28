@@ -28,6 +28,8 @@ if str(ROOT) not in sys.path:
 
 from continuity_receipt import verify_bundle  # noqa: E402
 from continuity_receipt.canon import canonical_bytes, sha256_prefixed  # noqa: E402
+from gate_lite.delegation import DelegationError, verify_delegation_chain  # noqa: E402
+from gate_lite.dual_verify import verify_bundle_dual  # noqa: E402
 from gate_lite.orchestrator import Orchestrator, build_runner  # noqa: E402
 
 
@@ -110,10 +112,25 @@ def _execute_directive(
     worker_id: str,
     directive: dict[str, Any],
     hmac_key: str | None = None,
+    trusted_roots: set[str] | None = None,
+    rust_verifier_bin: str | Path | None = None,
+    require_rust_verifier: bool = False,
 ) -> dict[str, Any]:
     action = directive["action"]
     tenant = str(directive.get("tenant") or default_tenant)
     slot_id = str(directive["slot"])
+
+    delegation_summary: dict[str, Any] | None = None
+    if trusted_roots:
+        chain = directive.get("delegation_chain")
+        if not chain:
+            raise DelegationError("delegation_required", "directive missing signed delegation_chain")
+        delegation_summary = verify_delegation_chain(
+            chain,
+            trusted_roots=trusted_roots,
+            required_capability=f"action:{action}",
+            expected_subject=directive.get("agent"),
+        )
 
     if action == "mandala.exec":
         result = orch.exec_(
@@ -123,6 +140,7 @@ def _execute_directive(
             idempotency_key=directive.get("idempotency_key"),
             token=directive.get("token"),
             agent_id=directive.get("agent"),
+            auto_rollback=bool(directive.get("auto_rollback", False)),
         )
         if directive.get("terminate") and orch.status(tenant, slot_id)["slot"]["state"] == "active":
             term = orch.terminate(tenant, slot_id, reason=directive.get("reason", "completed"))
@@ -145,7 +163,22 @@ def _execute_directive(
     status_info = orch.status(tenant, slot_id)
     task_id = status_info["slot"].get("task_id") or orch.task_id_for(slot_id)
     bundle = orch.receipt(task_id)
-    verdict = verify_bundle(bundle).as_dict()["verdict"] if bundle.get("receipts") else "NONE"
+    dual_verified = False
+    rust_verdict = None
+    if bundle.get("receipts"):
+        if rust_verifier_bin or require_rust_verifier:
+            dual = verify_bundle_dual(
+                bundle,
+                rust_verifier_bin=rust_verifier_bin,
+                require_rust=require_rust_verifier,
+            )
+            verdict = dual["verdict"]
+            dual_verified = bool(dual["dual_verified"])
+            rust_verdict = dual["rust"].get("verdict") or dual["rust"].get("status")
+        else:
+            verdict = verify_bundle(bundle).as_dict()["verdict"]
+    else:
+        verdict = "NONE"
     receipt_ids = result.get("receipt_ids", [])
     pointer: dict[str, Any] = {
         "schema": "mandala-cpr-pointer/0.5",
@@ -162,6 +195,13 @@ def _execute_directive(
         "bundle_sha256": sha256_prefixed(canonical_bytes(bundle)),
         "verdict": verdict,
     }
+    if rust_verifier_bin or require_rust_verifier:
+        pointer["dual_verified"] = dual_verified
+        pointer["rust_verdict"] = rust_verdict
+    if delegation_summary is not None:
+        pointer["delegation_root"] = delegation_summary["root_did"]
+        pointer["delegation_depth"] = delegation_summary["depth"]
+        pointer["delegation_leaf_digest"] = delegation_summary["leaf_digest"]
     return _sign_pointer(pointer, hmac_key)
 
 
@@ -194,6 +234,9 @@ def poll_once(
     post_path: str,
     state_dir: Path,
     hmac_key: str | None = None,
+    trusted_roots: set[str] | None = None,
+    rust_verifier_bin: str | Path | None = None,
+    require_rust_verifier: bool = False,
 ) -> list[dict[str, Any]]:
     seen_path = state_dir / f"dialout-seen-{worker_id}.json"
     seen = _load_seen(seen_path)
@@ -208,7 +251,16 @@ def poll_once(
         if job_id in seen:
             continue
         try:
-            pointer = _execute_directive(orch, tenant, worker_id, directive, hmac_key=hmac_key)
+            pointer = _execute_directive(
+                orch,
+                tenant,
+                worker_id,
+                directive,
+                hmac_key=hmac_key,
+                trusted_roots=trusted_roots,
+                rust_verifier_bin=rust_verifier_bin,
+                require_rust_verifier=require_rust_verifier,
+            )
         except Exception as exc:  # noqa: BLE001 - worker reports typed execution error outbound
             pointer = _sign_pointer(
                 {
@@ -243,6 +295,9 @@ def main(argv=None) -> int:
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--interval-s", type=float, default=2.0)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--trusted-root", action="append", default=[], help="Trusted Root DID required for delegation_chain verification")
+    parser.add_argument("--rust-verifier", default=None, help="Path to independent Rust continuity-receipt-verify binary")
+    parser.add_argument("--require-rust-verifier", action="store_true", help="Fail closed if independent Rust verifier is unavailable")
     args = parser.parse_args(argv)
 
     runner_path = args.runner or os.environ.get("WM_GATELITE_RUNNER")
@@ -254,6 +309,7 @@ def main(argv=None) -> int:
     state_dir.mkdir(parents=True, exist_ok=True)
     orch = Orchestrator(state_dir, runner=runner)
     hmac_key = os.environ.get("WM_CPR_HMAC_KEY")
+    trusted_roots = set(args.trusted_root) if args.trusted_root else None
 
     while True:
         out = poll_once(
@@ -265,6 +321,9 @@ def main(argv=None) -> int:
             post_path=args.post_path,
             state_dir=state_dir,
             hmac_key=hmac_key,
+            trusted_roots=trusted_roots,
+            rust_verifier_bin=args.rust_verifier,
+            require_rust_verifier=args.require_rust_verifier,
         )
         if out or args.once:
             print(json.dumps({"worker_id": args.worker_id, "dispatched": out}))
