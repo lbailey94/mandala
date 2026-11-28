@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gate_lite.errors import PreflightError  # noqa: E402
-from gate_lite.homeostat import evaluate_homeostat  # noqa: E402
+from gate_lite.homeostat import evaluate_homeostat, select_homeostatic_route  # noqa: E402
 from gate_lite.pre_command import PolicyError, evaluate_pre_command  # noqa: E402
 from gate_lite.sangha_bridge import OccupiedScopeError, compile_sangha_leases  # noqa: E402
 
@@ -75,13 +75,15 @@ def resolve_grimoire_runner(root: Path, profile_path: Path | None = None) -> tup
     return None, f"unsupported Grimoire runner_profile: {runner_id!r}"
 
 
-def build_orchestrator(args):
+def build_orchestrator(args, *, homeostat_route: dict | None = None):
     from gate_lite.orchestrator import Orchestrator, build_runner  # noqa: PLC0415
 
     runner_path = args.runner or os.environ.get("WM_GATELITE_RUNNER")
     auto_flag = getattr(args, "auto_runner", False) or (runner_path == "auto")
     grimoire_diag = None
-    if auto_flag:
+    if homeostat_route and homeostat_route.get("runner_path") and (auto_flag or not runner_path):
+        runner_path = homeostat_route["runner_path"]
+    elif auto_flag:
         runner_path, grimoire_diag = resolve_grimoire_runner(ROOT)
     slice_mode = args.slice or os.environ.get("WM_GATELITE_SLICE") == "1"
     sandbox_class = getattr(args, "sandbox_class", None) or os.environ.get("WM_MANDALA_SANDBOX_CLASS")
@@ -167,8 +169,10 @@ def main(argv=None) -> int:
     exec_cmd.add_argument(
         "--homeostat",
         action="store_true",
-        help="check Lakshmi homeostasis before spawning; shed load on critical regime unless WM_ACTUATION=0",
+        help="check Lakshmi homeostasis before spawning; dynamically route runner tier when --auto-runner is set and shed load on critical regime unless WM_ACTUATION=0 or --no-shed",
     )
+    exec_cmd.add_argument("--prefer-kvm", action="store_true", help="prefer firecracker-snap-v1 in optimal homeostatic regime when /dev/kvm snapshot is ready")
+    exec_cmd.add_argument("--no-shed", action="store_true", help="downgrade to Tier 1 Landlock instead of shedding load on critical regime")
     exec_cmd.add_argument("--lakshmi-dir", default=None, help="override Lakshmi mirror dir for --homeostat")
 
     settle = sub.add_parser("settle")
@@ -215,6 +219,8 @@ def main(argv=None) -> int:
     # -- CLI-first Command & Control plane (agent-automatable JSON) --------
     homeostat_cmd = sub.add_parser("homeostat", help="Read Lakshmi Harmony Vector and compute CLI execution budget")
     homeostat_cmd.add_argument("--lakshmi-dir", default=None)
+    homeostat_cmd.add_argument("--resolve-runner", action="store_true", help="resolve concrete executable path for recommended tier")
+    homeostat_cmd.add_argument("--prefer-kvm", action="store_true", help="prefer firecracker-snap-v1 when optimal and KVM ready")
 
     shell_cmd = sub.add_parser("shell", help="Emit unified mandala.shell.v1 CLI estate snapshot (zero GUI)")
     shell_cmd.add_argument("--lakshmi-dir", default=None)
@@ -227,7 +233,8 @@ def main(argv=None) -> int:
     gc.add_argument("--workspace", default="/workspace")
     gc.add_argument("--strict", action="store_true")
     gc.add_argument("--kekkai", action="store_true", help="also consult local $0 Huginn-3 AF_UNIX Kekkai")
-    gc.add_argument("--kekkai-enforce", action="store_true", help="exit non-zero if Huginn-3 vetoes")
+    gc.add_argument("--kekkai-auto", action="store_true", help="consult Huginn-3 only when homeostat allows (skips in conserve/critical)")
+    gc.add_argument("--kekkai-enforce", action="store_true", help="exit non-zero if Huginn-3 emits a calibrated high-confidence veto")
     gc.add_argument("--homeostat", action="store_true", help="include Lakshmi homeostatic regime check")
     gc.add_argument("--lakshmi-dir", default=None)
 
@@ -267,6 +274,8 @@ def main(argv=None) -> int:
     # Stateless / read-only C2 commands run without requiring an Orchestrator state dir
     if args.cmd == "homeostat":
         out = evaluate_homeostat(args.lakshmi_dir)
+        if args.resolve_runner:
+            out["route"] = select_homeostatic_route(out, gate_lite_root=ROOT, prefer_kvm=args.prefer_kvm)
         print(json.dumps(out, indent=2))
         return 4 if out["budget"]["shed_load"] else 0
 
@@ -296,20 +305,30 @@ def main(argv=None) -> int:
             out["denial"] = exc.as_dict()
             print(json.dumps(out, indent=2))
             return 2
-        if args.homeostat:
+        hs = None
+        if args.homeostat or args.kekkai_auto:
             hs = evaluate_homeostat(args.lakshmi_dir)
             out["homeostat"] = hs
+            out["route"] = select_homeostatic_route(hs, gate_lite_root=ROOT)
             if hs["budget"]["shed_load"]:
                 out["allowed"] = False
                 out["shed_load"] = True
                 print(json.dumps(out, indent=2))
                 return 4
-        if args.kekkai or args.kekkai_enforce:
+        run_kekkai = args.kekkai or args.kekkai_enforce
+        if args.kekkai_auto:
+            if hs and hs["budget"].get("kekkai_mode") == "deterministic_only":
+                out["kekkai"] = {"skipped": True, "reason": "homeostat_deterministic_only", "regime": hs["regime"]}
+                run_kekkai = False
+            else:
+                run_kekkai = True
+        if run_kekkai:
             from gate_lite.kekkai_neural import classify_command_plan  # noqa: PLC0415
 
             kk = classify_command_plan(plan)
             out["kekkai"] = kk
-            if args.kekkai_enforce and kk.get("verdict") == "veto":
+            enforced_verdict = kk.get("calibrated_verdict") or kk.get("verdict")
+            if args.kekkai_enforce and enforced_verdict == "veto":
                 out["allowed"] = False
                 print(json.dumps(out, indent=2))
                 return 2
@@ -380,16 +399,29 @@ def main(argv=None) -> int:
             print(json.dumps({"error": exc.code, "detail": str(exc)}), file=sys.stderr)
             return 2
     token = None
+    exec_hs = None
+    exec_route = None
     if args.cmd == "exec":
         token = sys.stdin.readline().rstrip("\r\n") if args.token_stdin else args.token
         if not token:
             print(json.dumps({"error": "token_required", "detail": "pass token input is empty"}), file=sys.stderr)
             return 2
+        if args.homeostat:
+            exec_hs = evaluate_homeostat(args.lakshmi_dir)
+            if exec_hs["budget"]["shed_load"] and not args.no_shed:
+                print(json.dumps({"error": "homeostatic_shed_load", "homeostat": exec_hs}), file=sys.stderr)
+                return 4
+            if not args.demo:
+                exec_route = select_homeostatic_route(
+                    exec_hs,
+                    gate_lite_root=ROOT,
+                    prefer_kvm=getattr(args, "prefer_kvm", False),
+                )
 
     from gate_lite.orchestrator import EmitterError  # noqa: PLC0415
 
     try:
-        orch = build_orchestrator(args)
+        orch = build_orchestrator(args, homeostat_route=exec_route)
     except PreflightError as exc:
         print(json.dumps(exc.as_dict()), file=sys.stderr)
         return 3
@@ -408,10 +440,6 @@ def main(argv=None) -> int:
                 idempotency_key=args.idempotency_key,
             )
         elif args.cmd == "exec":
-            hs = evaluate_homeostat(args.lakshmi_dir) if args.homeostat else None
-            if hs and hs["budget"]["shed_load"]:
-                print(json.dumps({"error": "homeostatic_shed_load", "homeostat": hs}), file=sys.stderr)
-                return 4
             output = orch.exec_(
                 args.tenant,
                 args.slot,
@@ -421,8 +449,15 @@ def main(argv=None) -> int:
                 trace_path=args.trace,
                 auto_rollback=args.auto_rollback,
             )
-            if hs is not None:
-                output["homeostat"] = {"regime": hs["regime"], "harmony_score": hs["harmony_score"]}
+            if exec_hs is not None:
+                output["homeostat"] = {
+                    "regime": exec_hs["regime"],
+                    "harmony_score": exec_hs["harmony_score"],
+                    "selected_runner": exec_route["selected_runner"] if exec_route else None,
+                    "routed_by": exec_route["routed_by"] if exec_route else "explicit",
+                    "kekkai_mode": exec_hs["budget"]["kekkai_mode"],
+                    "recommended_concurrency": exec_hs["budget"]["recommended_concurrency"],
+                }
         elif args.cmd == "settle":
             output = orch.settle(args.tenant, args.slot, args.rail, args.rail_ref, args.minor)
         elif args.cmd == "terminate":

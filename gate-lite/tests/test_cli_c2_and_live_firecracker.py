@@ -86,6 +86,116 @@ class TestLakshmiHomeostat(unittest.TestCase):
                 self.assertFalse(disarmed["wm_actuation_armed"])
                 self.assertFalse(disarmed["budget"]["shed_load"])
 
+    def test_homeostatic_auto_routing_and_kekkai_auto_across_regimes(self):
+        from gate_lite.homeostat import select_homeostatic_route
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lak = root / "lakshmi"
+            lak.mkdir()
+
+            def set_regime(harmony: float, energy: float, stab: float = 0.95):
+                (lak / "latest.json").write_text(
+                    json.dumps(
+                        {
+                            "written_at": now,
+                            "snapshot": {
+                                "harmony_score": harmony,
+                                "dims": {
+                                    "responsiveness": {"score": 0.85},
+                                    "stability": {"score": stab},
+                                    "energy": {"score": energy},
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            # 1. conserve -> routes to Tier 1 landlock-wm-direct-v1, kekkai-auto skips neural
+            set_regime(0.58, 0.25)
+            rc, out, _ = _run_ctl(["homeostat", "--lakshmi-dir", str(lak), "--resolve-runner"])
+            self.assertEqual(rc, 0)
+            h_cons = json.loads(out)
+            self.assertEqual(h_cons["regime"], "conserve")
+            if shutil.which("wm-sandbox"):
+                self.assertEqual(h_cons["route"]["selected_runner"], "landlock-wm-direct-v1")
+                self.assertEqual(h_cons["route"]["routed_by"], "homeostat")
+
+            rc, out, _ = _run_ctl(
+                ["gate-check", "--payload-ref", "echo ok", "--strict", "--kekkai-auto", "--lakshmi-dir", str(lak)]
+            )
+            self.assertEqual(rc, 0)
+            gc_cons = json.loads(out)
+            self.assertTrue(gc_cons["kekkai"]["skipped"])
+            self.assertEqual(gc_cons["kekkai"]["reason"], "homeostat_deterministic_only")
+
+            # 2. optimal -> routes to Tier 2 bwrap-landlock-v1 (or Tier 3 firecracker with --prefer-kvm)
+            set_regime(0.84, 0.90)
+            hs_opt = evaluate_homeostat(lak)
+            route_opt = select_homeostatic_route(hs_opt, gate_lite_root=ROOT)
+            if shutil.which("bwrap") and shutil.which("wm-sandbox"):
+                self.assertEqual(route_opt["selected_runner"], "bwrap-landlock-v1")
+                self.assertEqual(route_opt["routed_by"], "homeostat")
+
+            # 3. critical + WM_ACTUATION=1 -> exec refuses with exit 4 before spawning
+            set_regime(0.32, 0.15, stab=0.45)
+            state_dir = root / "state"
+            rc, _, _ = _run_ctl(["--state", str(state_dir), "tenant-add", "--tenant", "t", "--agent", "did:key:zA"])
+            self.assertEqual(rc, 0)
+            rc, out, _ = _run_ctl(["--state", str(state_dir), "pass", "--tenant", "t", "--agent", "did:key:zA"])
+            self.assertEqual(rc, 0)
+            issued = json.loads(out)
+            with patch.dict(os.environ, {"WM_ACTUATION": "1"}):
+                rc, _, err = _run_ctl(
+                    [
+                        "--state",
+                        str(state_dir),
+                        "--auto-runner",
+                        "exec",
+                        "--tenant",
+                        "t",
+                        "--slot",
+                        issued["slot_id"],
+                        "--payload-ref",
+                        "echo ok",
+                        "--token",
+                        issued["token"],
+                        "--homeostat",
+                        "--lakshmi-dir",
+                        str(lak),
+                    ]
+                )
+                self.assertEqual(rc, 4)
+                self.assertEqual(json.loads(err)["error"], "homeostatic_shed_load")
+
+            # 4. critical + --no-shed + --demo -> executes cleanly instead of shedding
+            with patch.dict(os.environ, {"WM_ACTUATION": "1"}):
+                rc, out, _ = _run_ctl(
+                    [
+                        "--state",
+                        str(state_dir),
+                        "--demo",
+                        "exec",
+                        "--tenant",
+                        "t",
+                        "--slot",
+                        issued["slot_id"],
+                        "--payload-ref",
+                        "echo ok",
+                        "--token",
+                        issued["token"],
+                        "--homeostat",
+                        "--no-shed",
+                        "--lakshmi-dir",
+                        str(lak),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                ex = json.loads(out)
+                self.assertEqual(ex["homeostat"]["regime"], "critical")
+
 
 class TestCliCommandAndControlPlane(unittest.TestCase):
     def test_gate_check_homeostat_sangha_delegate_and_verify_dual_cli(self):
@@ -264,6 +374,92 @@ class TestLiveFirecrackerOrchestratorExec(unittest.TestCase):
             with self.assertRaises(RunnerProfileError) as ctx:
                 runner._load_verified_fc_api_exec()
             self.assertEqual(ctx.exception.code, "runner_dependency_mismatch")
+
+    def test_fc_workspace_relpath_validator_blocks_traversal_and_git(self):
+        import importlib.util
+
+        api_path = ROOT / "runners" / "firecracker-snap-v1" / "mandala-fc-api-exec.py"
+        spec = importlib.util.spec_from_file_location("_fc_api_test", str(api_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(str(mod._validate_relpath("src/app.py")), "src/app.py")
+        for bad in ("../escape.txt", "/etc/passwd", "a/../../b", ".git/config", ""):
+            with self.assertRaises(ValueError):
+                mod._validate_relpath(bad)
+
+    def test_stateful_kvm_workspace_ro_immutability_and_rw_sync_with_dual_cpr05(self):
+        fc_bin = Path(shutil.which("firecracker"))
+        digests = {
+            name: _sha256(DEFAULT_SNAP_DIR / name)
+            for name in ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
+        }
+        runner = FirecrackerSnapRunner(
+            str(FC_RUNNER),
+            snapshot_dir=DEFAULT_SNAP_DIR,
+            expected_image_digests=digests,
+            expected_firecracker_sha256=_sha256(fc_bin),
+            cpuset="0-1",
+            smt_isolated=True,
+        )
+        rust_bin = discover_rust_verifier()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orch = Orchestrator(root / "state", runner=runner)
+            agent = "did:key:zLiveKvmWs"
+            orch.add_tenant("tenant", [agent])
+
+            # 1. Read-Only workspace (rw=False): guest reads input.txt, mutates guest /workspace, host stays immutable
+            s_ro = orch.pass_("tenant", agent, policy={"mode": "default"})
+            ws_ro = orch.workspaces_dir / s_ro["slot_id"]
+            (ws_ro / "input.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+            r_ro = orch.exec_(
+                "tenant",
+                s_ro["slot_id"],
+                json.dumps(
+                    {
+                        "program": "/bin/sh",
+                        "args": ["-c", "cat input.txt && echo pwn > input.txt && touch guest_only.txt"],
+                        "rw": False,
+                    }
+                ),
+                token=s_ro["token"],
+            )
+            self.assertEqual(r_ro["exit"], 0)
+            self.assertEqual((ws_ro / "input.txt").read_text(encoding="utf-8"), "alpha\nbeta\ngamma\n")
+            self.assertFalse((ws_ro / "guest_only.txt").exists())
+            orch.terminate("tenant", s_ro["slot_id"])
+
+            # 2. Read-Write workspace (rw=True): guest writes out/upper.txt & deletes obsolete.txt; .git untouched
+            s_rw = orch.pass_("tenant", agent, policy={"mode": "default"})
+            ws_rw = orch.workspaces_dir / s_rw["slot_id"]
+            (ws_rw / "input.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+            (ws_rw / "obsolete.txt").write_text("delete me\n", encoding="utf-8")
+            (ws_rw / ".git").mkdir()
+            (ws_rw / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            r_rw = orch.exec_(
+                "tenant",
+                s_rw["slot_id"],
+                json.dumps(
+                    {
+                        "program": "/bin/sh",
+                        "args": ["-c", "mkdir -p out && tr a-z A-Z < input.txt > out/upper.txt && rm obsolete.txt && wc -l out/upper.txt"],
+                        "rw": True,
+                    }
+                ),
+                token=s_rw["token"],
+            )
+            self.assertEqual(r_rw["exit"], 0)
+            self.assertEqual((ws_rw / "out" / "upper.txt").read_text(encoding="utf-8"), "ALPHA\nBETA\nGAMMA\n")
+            self.assertFalse((ws_rw / "obsolete.txt").exists())
+            self.assertEqual((ws_rw / ".git" / "HEAD").read_text(encoding="utf-8"), "ref: refs/heads/main\n")
+
+            term = orch.terminate("tenant", s_rw["slot_id"])
+            bundle = orch.receipt(term["task_id"])
+            dual = verify_bundle_dual(bundle, rust_verifier_bin=rust_bin, require_rust=(rust_bin is not None))
+            self.assertTrue(dual["trusted"], dual)
+            if rust_bin is not None:
+                self.assertTrue(dual["dual_verified"])
 
 
 if __name__ == "__main__":

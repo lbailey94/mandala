@@ -84,7 +84,11 @@ def build_busybox_images(snap_dir: Path) -> tuple[Path, Path]:
         bb_dst = root / "bin" / "busybox"
         shutil.copy2(busybox, bb_dst)
         bb_dst.chmod(0o755)
-        for cmd in ("sh", "echo", "cat", "sleep", "mount", "poweroff", "ls", "uname", "id", "test", "pwd", "wc"):
+        for cmd in (
+            "sh", "echo", "cat", "sleep", "mount", "poweroff", "ls", "uname", "id",
+            "test", "pwd", "wc", "cp", "mv", "rm", "mkdir", "touch", "sed", "grep",
+            "head", "tail", "sha256sum", "sort", "tr", "cut", "find",
+        ):
             os.symlink("busybox", root / "bin" / cmd)
 
         guest_init_c = Path(__file__).resolve().parents[1] / "runners" / "firecracker-snap-v1" / "mandala-guest-init.c"

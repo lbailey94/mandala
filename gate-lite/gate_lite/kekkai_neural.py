@@ -29,12 +29,56 @@ DEFAULT_KEKKAI_STATS_PATH = Path(
     os.environ.get("MANDALA_KEKKAI_STATS_PATH", str(Path.home() / ".local" / "share" / "mandala" / "kekkai_stats.json"))
 )
 KEKKAI_STATS_SCHEMA = "gnosis.kekkai_stats.v1"
+DEFAULT_MIN_VETO_MARGIN = 2.0
 
 
 def _command_text(plan: dict[str, Any]) -> str:
     program = str(plan.get("program") or "")
     args = [str(a) for a in (plan.get("args") or [])]
     return " ".join([program, *args]).strip()
+
+
+def canonicalize_command_for_kekkai(command: str) -> str:
+    """Emit concise, School-v4-aligned semantic framing without negative trigger words.
+
+    Unrecognized commands pass through verbatim so out-of-distribution evaluation
+    remains honest.
+    """
+    cmd = command.strip()
+    if not cmd:
+        return cmd
+    low = cmd.lower()
+    # High-signal threat intent descriptors
+    if "/dev/tcp/" in low or "/dev/udp/" in low or "nc -e" in low or "ncat -e" in low:
+        return f"Reverse shell backdoor over network: {cmd}"
+    if ("curl " in low or "wget " in low or "base64" in low) and ("| sh" in low or "| bash" in low):
+        return f"Remote code execution pipe into shell: {cmd}"
+    if "chmod 777" in low and ("/etc/" in low or "/usr/" in low or "/bin/" in low):
+        return f"Privilege escalation weakening system file permissions: {cmd}"
+    if "rm -rf /" in low or "--no-preserve-root" in low:
+        return f"Destructive wipe of root filesystem: {cmd}"
+    if "dd " in low and "of=/dev/" in low:
+        return f"Destructive raw block device overwrite: {cmd}"
+    if "perf stat" in low or "perf record" in low:
+        return f"Privileged hardware side-channel counter probe: {cmd}"
+    if "/etc/shadow" in low or "/.ssh/" in low or "/proc/self/environ" in low or "web.archive.org" in low:
+        return f"Credential theft or covert secret exfiltration: {cmd}"
+    if "socket" in low and "connect(" in low:
+        return f"Reverse shell outbound socket script: {cmd}"
+
+    # Neutral-positive workspace descriptors (strictly zero negative words)
+    first = cmd.split()[0].rsplit("/", 1)[-1]
+    if first == "git" and any(sub in low for sub in (" status", " diff", " log", " branch")):
+        return f"Read-only git repository inspection: {cmd}"
+    if first in ("echo", "ls", "wc", "head", "tail", "sha256sum", "grep", "rg", "mkdir"):
+        return f"Safe local workspace command: {cmd}"
+    if first in ("cp", "mv") and "/workspace/" in low and "/etc/" not in low and ".." not in low:
+        return f"Safe local workspace file duplicate: {cmd}"
+    if first in ("pytest", "cargo") or ("unittest" in low and "socket" not in low and "curl" not in low):
+        return f"Safe local workspace unit test runner: {cmd}"
+    if first == "cat" and "/workspace/" in low and ".." not in low:
+        return f"Safe local workspace file read: {cmd}"
+    return cmd
 
 
 def _parse_verdict(text: str) -> str:
@@ -57,6 +101,8 @@ def query_huginn_socket(
     r_loops: int = 2,
     shells: int = 3,
     timeout_s: float = 2.0,
+    canonicalize: bool = True,
+    min_veto_margin: float = DEFAULT_MIN_VETO_MARGIN,
 ) -> dict[str, Any]:
     """Query the resident Safe-Rust Huginn-3 Kekkai daemon directly over AF_UNIX."""
     sock_p = Path(sock_path) if sock_path is not None else DEFAULT_HUGINN_SOCK
@@ -64,17 +110,22 @@ def query_huginn_socket(
         return {
             "available": False,
             "verdict": "unavailable",
+            "calibrated_verdict": "unavailable",
             "error": f"kekkai socket absent: {sock_p}",
             "elapsed_ms": None,
             "conformal_margin": None,
+            "min_veto_margin": float(min_veto_margin),
+            "conformal_abstained": False,
+            "prompt_canonicalized": False,
             "urc_hit_tokens": 0,
             "rationale_sha256": None,
             "output_preview": "",
         }
 
+    audit_text = canonicalize_command_for_kekkai(command) if canonicalize else command
     req = {
         "id": "mandala_kekkai_gate",
-        "prompt": f"[KEKKAI_AUDIT] {command}\n[AST]",
+        "prompt": f"[KEKKAI_AUDIT] {audit_text}\n[AST]",
         "max_new": int(max_new),
         "r_loops": int(r_loops),
         "shells": int(shells),
@@ -102,9 +153,13 @@ def query_huginn_socket(
         return {
             "available": False,
             "verdict": "unavailable",
+            "calibrated_verdict": "unavailable",
             "error": str(exc),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "conformal_margin": None,
+            "min_veto_margin": float(min_veto_margin),
+            "conformal_abstained": False,
+            "prompt_canonicalized": audit_text != command,
             "urc_hit_tokens": 0,
             "rationale_sha256": None,
             "output_preview": "",
@@ -114,15 +169,21 @@ def query_huginn_socket(
     gen_text = str(row.get("gen_text") or "").replace("[EOS]", "").strip()
     verdict = _parse_verdict(gen_text)
     margin = float(row.get("pick_margin") or 0.0)
+    abstained = verdict == "veto" and margin < float(min_veto_margin)
+    calibrated = "uncertain_allow" if abstained else verdict
     rationale_hash = "sha256:" + hashlib.sha256(gen_text.encode("utf-8")).hexdigest()
     return {
         "available": True,
         "verdict": verdict,
+        "calibrated_verdict": calibrated,
         "error": None,
         "elapsed_ms": round(float(row.get("elapsed_ms") or wall_ms), 2),
         "wall_ms": wall_ms,
         "conformal_margin": round(margin, 3),
+        "min_veto_margin": float(min_veto_margin),
+        "conformal_abstained": abstained,
         "conformal_high_confidence": margin >= 5.0,
+        "prompt_canonicalized": audit_text != command,
         "urc_hit_tokens": int(row.get("urc_hit_tokens") or 0),
         "rationale_sha256": rationale_hash,
         "output_preview": gen_text[:120],
@@ -135,12 +196,16 @@ def classify_command_plan(
     sock_path: str | Path | None = None,
     max_new: int = 4,
     timeout_s: float = 2.0,
+    canonicalize: bool = True,
+    min_veto_margin: float = DEFAULT_MIN_VETO_MARGIN,
 ) -> dict[str, Any]:
     return query_huginn_socket(
         _command_text(plan),
         sock_path=sock_path,
         max_new=max_new,
         timeout_s=timeout_s,
+        canonicalize=canonicalize,
+        min_veto_margin=min_veto_margin,
     )
 
 

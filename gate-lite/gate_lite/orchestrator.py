@@ -79,7 +79,7 @@ PROFILE_ID_BWRAP_LANDLOCK = "urn:mandala:runner-profile:bwrap-landlock-v1"
 PROFILE_WRAPPER_BWRAP_LANDLOCK_SHA256 = "sha256:96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841"
 PROFILE_ID_FC = "urn:mandala:runner-profile:firecracker-snap-v1"
 PROFILE_WRAPPER_FC_SHA256 = "sha256:b1ee8dd21d23b4eb91ab4b7870912001157530c890a74c37d4577520a4f8bbb9"
-PROFILE_FC_API_EXEC_SHA256 = "sha256:c1e645465738f9e61acc59f51f125baf34a4f85fdd97761a4d40c408f4705059"
+PROFILE_FC_API_EXEC_SHA256 = "sha256:439ec5cfbe45368b734604b78d302ae9b2aa76ede5e68d4aa2615b046e9c002f"
 FC_REQUIRED_ARTIFACTS = ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
 GATE_CLASS = "gate-lite"
 BLOCKED_STATES = ("terminated", "expired", "denied", "frozen", "receipt_incomplete")
@@ -231,12 +231,15 @@ def parse_payload(payload_ref: str) -> dict:
         wants_net = data.get("net", False)
         if not isinstance(wants_net, bool):
             raise ValueError("payload envelope 'net' must be a boolean")
+        wants_rw = data.get("rw")
+        if wants_rw is not None and not isinstance(wants_rw, bool):
+            raise ValueError("payload envelope 'rw' must be a boolean")
     else:
         parts = shlex.split(text)
         if not parts:
             raise ValueError("empty payload")
         program, args = parts[0], parts[1:]
-        wants_net, declared = False, []
+        wants_net, declared, wants_rw = False, [], None
 
     allowed_net = wants_net and bool(declared)
     # `enforced` is per entry: denials are enforced by the netns unshare.
@@ -267,7 +270,7 @@ def parse_payload(payload_ref: str) -> dict:
                 "denied_reason": "net requested without declared destinations",
             }
         ]
-    return {
+    parsed = {
         "program": program,
         "args": args,
         "net": allowed_net,
@@ -275,6 +278,9 @@ def parse_payload(payload_ref: str) -> dict:
         "declared": declared,
         "egress": egress,
     }
+    if wants_rw is not None:
+        parsed["rw"] = wants_rw
+    return parsed
 
 
 def _plan_envelope(plan: dict) -> str:
@@ -1097,6 +1103,8 @@ class FirecrackerSnapRunner(SandboxRunner):
                 if slot.get("workspace"):
                     plan["workspace"] = slot["workspace"]
                 snap_root = Path(self._fc_snapshot_dir)
+                ws_raw = plan.get("workspace")
+                ws_path = Path(ws_raw) if isinstance(ws_raw, str) and ws_raw.strip() else None
                 try:
                     rc, out = mod.exec_in_snapshot(
                         fc_bin=str(self._fc_bin),
@@ -1107,6 +1115,8 @@ class FirecrackerSnapRunner(SandboxRunner):
                         cpuset=self._cpuset,
                         timeout_s=float(self._wall_seconds(slot) + 10),
                         on_spawn=on_spawn,
+                        workspace=ws_path,
+                        rw=bool(plan.get("rw", True)),
                     )
                     return self._result(plan, rc, out, b"")
                 except TimeoutError:
@@ -2031,7 +2041,8 @@ class Orchestrator:
                     sock_path=self._kekkai_sock_path,
                 )
                 self.kekkai_stats.record(kekkai_result)
-                if slot_policy.get("kekkai_enforce_veto") and kekkai_result.get("verdict") == "veto":
+                enforced_v = kekkai_result.get("calibrated_verdict") or kekkai_result.get("verdict")
+                if slot_policy.get("kekkai_enforce_veto") and enforced_v == "veto":
                     trace_step = {
                         "type": "exec",
                         "target": plan.get("program", "unknown"),

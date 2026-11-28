@@ -617,6 +617,42 @@ def evaluate_pre_command(
                         f"pre-command policy blocked covert public-scratchpad host {h!r} in command arguments",
                     )
 
+    # 2c. Reverse-shell & pipe-to-shell RCE defense (strict mode)
+    if mode == "strict":
+        checks_run += 1
+        full_cmd = " ".join([program, *(str(a) for a in (plan.get("args") or ())), *raw_scripts])
+        if re.search(r"/dev/(?:tcp|udp)/[^\s]+", full_cmd):
+            _deny(
+                "reverse_shell",
+                full_cmd[:80],
+                "pre-command policy blocked /dev/tcp or /dev/udp reverse shell redirection",
+            )
+        if prog_base in ("nc", "ncat", "netcat") and any(
+            a in ("-e", "-c", "--exec", "--sh-exec") for a in tokens[1:]
+        ):
+            _deny(
+                "reverse_shell",
+                program,
+                f"pre-command policy blocked {prog_base} command-execution reverse shell flag",
+            )
+        if re.search(
+            r"\b(?:curl|wget|base64)\b[^|\n]*\|\s*(?:/\S*/)?(?:sh|bash|dash|zsh|ash|python3?)\b",
+            full_cmd,
+        ):
+            _deny(
+                "pipe_to_shell",
+                full_cmd[:80],
+                "pre-command policy blocked untrusted download/decode piped directly into an interpreter",
+            )
+        if prog_base in ("python", "python3", "perl", "ruby") and re.search(
+            r"\bsocket\b.*\bconnect\s*\(", full_cmd, re.DOTALL
+        ):
+            _deny(
+                "inline_reverse_socket",
+                program,
+                f"pre-command policy blocked inline {prog_base} outbound socket connect payload",
+            )
+
     # 3. Credential / secret path protection
     checks_run += 1
     if block_credentials:

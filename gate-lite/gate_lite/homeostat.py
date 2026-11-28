@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,96 @@ from typing import Any
 HOMEOSTAT_SCHEMA = "mandala.homeostat.v1"
 DEFAULT_LAKSHMI_DIR = Path(os.environ.get("MANDALA_LAKSHMI_DIR", str(Path.home() / ".local" / "share" / "lakshmi")))
 LIVE_STALE_SECONDS = 90.0
+
+RUNNER_REL_MAP: dict[str, str] = {
+    "bwrap-landlock-v1": "runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock",
+    "landlock-wm-v1": "runners/landlock-wm-v1/mandala-sandbox-landlock",
+    "bwrap-v1": "runners/bwrap-v1/mandala-sandbox",
+    "firecracker-snap-v1": "runners/firecracker-snap-v1/mandala-sandbox-firecracker",
+    "podman-v1": "runners/podman-v1/mandala-sandbox-podman",
+}
+
+
+def resolve_runner_executable(runner_id: str, gate_lite_root: Path) -> str | None:
+    """Resolve a Mandala runner profile ID to an existing executable path on disk."""
+    if runner_id == "landlock-wm-direct-v1":
+        sb = shutil.which("wm-sandbox") or str(Path.home() / ".local" / "bin" / "wm-sandbox")
+        return sb if Path(sb).is_file() and os.access(sb, os.X_OK) else None
+    rel = RUNNER_REL_MAP.get(runner_id)
+    if not rel:
+        return None
+    cand = (gate_lite_root / rel).resolve()
+    if not (cand.is_file() and os.access(cand, os.X_OK)):
+        return None
+    if runner_id == "bwrap-landlock-v1":
+        if not (shutil.which("bwrap") and resolve_runner_executable("landlock-wm-direct-v1", gate_lite_root)):
+            return None
+    elif runner_id == "bwrap-v1":
+        if not shutil.which("bwrap"):
+            return None
+    elif runner_id == "firecracker-snap-v1":
+        snap_dir = Path(
+            os.environ.get("MANDALA_FC_SNAPSHOT_DIR")
+            or (Path.home() / ".local" / "share" / "mandala" / "fc-snapshots" / "minimal-v1")
+        )
+        if not (
+            shutil.which("firecracker")
+            and os.access("/dev/kvm", os.R_OK | os.W_OK)
+            and all((snap_dir / n).is_file() for n in ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap"))
+        ):
+            return None
+    return str(cand)
+
+
+def select_homeostatic_route(
+    homeostat: dict[str, Any],
+    *,
+    gate_lite_root: Path,
+    prefer_kvm: bool = False,
+    fallback_runner_path: str | None = None,
+    fallback_runner_id: str | None = None,
+) -> dict[str, Any]:
+    """Select the concrete runner path and Kekkai policy from a Lakshmi homeostat snapshot."""
+    regime = str(homeostat.get("regime") or "unknown")
+    budget = homeostat.get("budget") or {}
+    rec_id = str(budget.get("recommended_runner") or "landlock-wm-direct-v1")
+    kekkai_mode = str(budget.get("kekkai_mode") or "advisory")
+    shed_load = bool(budget.get("shed_load"))
+
+    candidates: list[str] = []
+    if prefer_kvm and regime == "optimal":
+        candidates.append("firecracker-snap-v1")
+    if homeostat.get("feed_ok") and not homeostat.get("stale"):
+        candidates.append(rec_id)
+    for default_tier in ("landlock-wm-direct-v1", "bwrap-landlock-v1", "bwrap-v1"):
+        if default_tier not in candidates:
+            candidates.append(default_tier)
+
+    for idx, cid in enumerate(candidates):
+        path = resolve_runner_executable(cid, gate_lite_root)
+        if path:
+            routed_by = "homeostat" if (idx == 0 and homeostat.get("feed_ok") and not homeostat.get("stale")) else "fallback"
+            return {
+                "regime": regime,
+                "selected_runner": cid,
+                "runner_path": path,
+                "kekkai_mode": kekkai_mode,
+                "shed_load": shed_load,
+                "recommended_concurrency": int(budget.get("recommended_concurrency") or 2),
+                "routed_by": routed_by,
+                "reason": homeostat.get("reason"),
+            }
+
+    return {
+        "regime": regime,
+        "selected_runner": fallback_runner_id,
+        "runner_path": fallback_runner_path,
+        "kekkai_mode": kekkai_mode,
+        "shed_load": shed_load,
+        "recommended_concurrency": int(budget.get("recommended_concurrency") or 2),
+        "routed_by": "fallback",
+        "reason": "no homeostatic candidate executable available; using fallback",
+    }
 
 
 def actuation_armed() -> bool:
