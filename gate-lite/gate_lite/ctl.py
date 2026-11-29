@@ -13,7 +13,12 @@ sys.path.insert(0, str(ROOT))
 from gate_lite.errors import PreflightError  # noqa: E402
 from gate_lite.homeostat import evaluate_homeostat, select_homeostatic_route  # noqa: E402
 from gate_lite.pre_command import PolicyError, evaluate_pre_command  # noqa: E402
-from gate_lite.sangha_bridge import OccupiedScopeError, compile_sangha_leases  # noqa: E402
+from gate_lite.sangha_bridge import (  # noqa: E402
+    DEFAULT_SANGHA_URL,
+    OccupiedScopeError,
+    compile_sangha_leases,
+    fetch_live_sangha_leases,
+)
 
 
 def _parse_payload_light(payload_ref: str) -> dict:
@@ -248,7 +253,29 @@ def main(argv=None) -> int:
     sc.add_argument("--rw", action="append", default=[])
     sc.add_argument("--ro", action="append", default=[])
     sc.add_argument("--claims-json", default=None, help="JSON file containing active Sangha claims list")
+    sc.add_argument("--live-sangha", action="store_true", help="fetch live leases from Sangha Group Chat (:8787/api/chat/roster)")
+    sc.add_argument("--sangha-url", default=None, help=f"override Sangha Group Chat base URL (default {DEFAULT_SANGHA_URL})")
     sc.add_argument("--allow-net", action="store_true")
+
+    pf = sub.add_parser(
+        "preflight",
+        help="One-call cross-session agent preflight gate: Lakshmi homeostat + live Sangha leases + pre_command/Kekkai + runner route",
+    )
+    pf.add_argument("--agent", required=True, help="caller alias or session cid (e.g. @session3 or cid8)")
+    pf.add_argument("--rw", action="append", default=[], help="requested writable repo/path scope(s)")
+    pf.add_argument("--ro", action="append", default=[], help="requested read-only path scope(s)")
+    pf.add_argument("--payload-ref", default=None, help="optional command/JSON payload to gate with pre_command + Kekkai")
+    pf.add_argument("--workspace", default="/workspace")
+    pf.add_argument("--strict", action="store_true", help="enable strict pre_command policy (credentials, side-channels, RCE)")
+    pf.add_argument("--kekkai-auto", action="store_true", help="consult Huginn-3 only when homeostat allows (skips in conserve/critical)")
+    pf.add_argument("--kekkai-enforce", action="store_true", help="exit 2 on calibrated high-confidence Huginn-3 veto")
+    pf.add_argument("--live-sangha", action="store_true", help="fetch live leases from Sangha Group Chat (:8787/api/chat/roster)")
+    pf.add_argument("--sangha-url", default=None, help=f"override Sangha Group Chat base URL (default {DEFAULT_SANGHA_URL})")
+    pf.add_argument("--claims-json", default=None, help="optional JSON file of additional Sangha claims")
+    pf.add_argument("--lakshmi-dir", default=None, help="override Lakshmi mirror dir")
+    pf.add_argument("--prefer-kvm", action="store_true", help="prefer firecracker-snap-v1 in optimal regime when KVM snapshot ready")
+    pf.add_argument("--no-shed", action="store_true", help="downgrade instead of returning exit 4 on critical homeostasis")
+    pf.add_argument("--allow-net", action="store_true")
 
     dl = sub.add_parser("delegate", help="Mint, attenuate, or verify Ed25519 DelegationProof chains")
     dl_sub = dl.add_subparsers(dest="delegate_cmd", required=True)
@@ -349,6 +376,10 @@ def main(argv=None) -> int:
 
     if args.cmd == "sangha-compile":
         claims = json.loads(Path(args.claims_json).read_text(encoding="utf-8")) if args.claims_json else []
+        sangha_feed = None
+        if args.live_sangha or args.sangha_url:
+            live_claims, sangha_feed = fetch_live_sangha_leases(args.sangha_url)
+            claims = [*claims, *live_claims]
         try:
             out = compile_sangha_leases(
                 claims,
@@ -358,8 +389,92 @@ def main(argv=None) -> int:
                 allow_net=args.allow_net,
             )
         except OccupiedScopeError as exc:
-            print(json.dumps(exc.as_dict(), indent=2), file=sys.stderr)
+            err_body = exc.as_dict()
+            if sangha_feed is not None:
+                err_body["sangha_feed"] = sangha_feed
+            print(json.dumps(err_body, indent=2), file=sys.stderr)
             return 3
+        if sangha_feed is not None:
+            out["sangha_feed"] = sangha_feed
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.cmd == "preflight":
+        hs = evaluate_homeostat(args.lakshmi_dir)
+        route = select_homeostatic_route(hs, gate_lite_root=ROOT, prefer_kvm=args.prefer_kvm)
+        out: dict = {
+            "schema": "mandala.preflight.v1",
+            "allowed": True,
+            "exit_code": 0,
+            "agent": args.agent,
+            "homeostat": hs,
+            "route": route,
+        }
+        if hs["budget"]["shed_load"] and not args.no_shed:
+            out["allowed"] = False
+            out["exit_code"] = 4
+            out["reason"] = "homeostatic_shed_load"
+            print(json.dumps(out, indent=2))
+            return 4
+
+        claims = json.loads(Path(args.claims_json).read_text(encoding="utf-8")) if args.claims_json else []
+        sangha_feed = None
+        if args.live_sangha or args.sangha_url:
+            live_claims, sangha_feed = fetch_live_sangha_leases(args.sangha_url)
+            claims = [*claims, *live_claims]
+        try:
+            compiled = compile_sangha_leases(
+                claims,
+                agent_id=args.agent,
+                requested_write_scopes=args.rw,
+                requested_read_scopes=args.ro,
+                allow_net=args.allow_net,
+            )
+            if sangha_feed is not None:
+                compiled["sangha_feed"] = sangha_feed
+            out["sangha"] = compiled
+        except OccupiedScopeError as exc:
+            out["allowed"] = False
+            out["exit_code"] = 3
+            out["reason"] = "scope_occupied"
+            out["occupied"] = exc.as_dict()
+            if sangha_feed is not None:
+                out["sangha_feed"] = sangha_feed
+            print(json.dumps(out, indent=2))
+            return 3
+
+        if args.payload_ref:
+            plan = _parse_payload_light(args.payload_ref)
+            policy = {"mode": "strict" if args.strict else "default"}
+            try:
+                out["pre_command"] = evaluate_pre_command(plan, workspace=args.workspace, policy=policy)
+            except PolicyError as exc:
+                out["allowed"] = False
+                out["exit_code"] = 2
+                out["reason"] = "policy_denied"
+                out["denial"] = exc.as_dict()
+                print(json.dumps(out, indent=2))
+                return 2
+            run_kekkai = args.kekkai_enforce
+            if args.kekkai_auto:
+                if hs["budget"].get("kekkai_mode") == "deterministic_only":
+                    out["kekkai"] = {"skipped": True, "reason": "homeostat_deterministic_only", "regime": hs["regime"]}
+                    run_kekkai = False
+                else:
+                    run_kekkai = True
+            if run_kekkai:
+                from gate_lite.kekkai_neural import classify_command_plan  # noqa: PLC0415
+
+                kk = classify_command_plan(plan)
+                out["kekkai"] = kk
+                enforced_v = kk.get("calibrated_verdict") or kk.get("verdict")
+                if args.kekkai_enforce and enforced_v == "veto":
+                    out["allowed"] = False
+                    out["exit_code"] = 2
+                    out["reason"] = "kekkai_neural_veto"
+                    print(json.dumps(out, indent=2))
+                    return 2
+
         print(json.dumps(out, indent=2))
         return 0
 

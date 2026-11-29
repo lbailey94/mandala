@@ -238,6 +238,30 @@ static void handle_ws_sync(void) {
     fflush(stdout);
 }
 
+static void handle_ws_mount(int rw) {
+    (void)umount2(WS_ROOT, 0);
+    unsigned long flags = MS_NOATIME | (rw ? 0UL : MS_RDONLY);
+    if (mount("/dev/vdb", WS_ROOT, "ext4", flags, NULL) != 0) {
+        (void)mount("tmpfs", WS_ROOT, "tmpfs", 0, "size=16m");
+        fputs("MANDALA_WS_ERR\n", stdout);
+        fflush(stdout);
+        return;
+    }
+    fputs("MANDALA_WS_OK\n", stdout);
+    fflush(stdout);
+}
+
+static void handle_ws_umount(void) {
+    sync();
+    if (umount2(WS_ROOT, 0) != 0) {
+        fputs("MANDALA_WS_ERR\n", stdout);
+        fflush(stdout);
+        return;
+    }
+    fputs("MANDALA_WS_OK\n", stdout);
+    fflush(stdout);
+}
+
 static void handle_exec(const char *hex_payload) {
     static uint8_t raw[MAX_LINE / 2 + 2];
     ssize_t n = hex_decode(hex_payload, raw, sizeof(raw) - 2);
@@ -317,6 +341,7 @@ static void handle_exec(const char *hex_payload) {
 }
 
 int main(void) {
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
     mount("tmpfs", "/tmp", "tmpfs", 0, "size=16m");
@@ -335,6 +360,12 @@ int main(void) {
     while (fgets(line, sizeof(line), stdin) != NULL) {
         if (strncmp(line, "MANDALA_EXEC ", 13) == 0) {
             handle_exec(line + 13);
+        } else if (strncmp(line, "MANDALA_WS_MOUNT_RW", 19) == 0) {
+            handle_ws_mount(1);
+        } else if (strncmp(line, "MANDALA_WS_MOUNT_RO", 19) == 0) {
+            handle_ws_mount(0);
+        } else if (strncmp(line, "MANDALA_WS_UMOUNT", 17) == 0) {
+            handle_ws_umount();
         } else if (strncmp(line, "MANDALA_WS_BEGIN ", 17) == 0) {
             handle_ws_begin(line + 17);
         } else if (strncmp(line, "MANDALA_WS_CHUNK ", 17) == 0) {

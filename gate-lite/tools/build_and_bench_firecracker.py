@@ -142,6 +142,19 @@ def build_busybox_images(snap_dir: Path) -> tuple[Path, Path]:
             capture_output=True,
             text=True,
         )
+
+        # 3. Build 64 MiB sparse empty ext4 template for secondary virtio-blk workspace drive (/dev/vdb)
+        ws_tpl = snap_dir / "ws_template.ext4"
+        if ws_tpl.exists():
+            ws_tpl.unlink()
+        with ws_tpl.open("wb") as fh:
+            fh.truncate(64 * 1024 * 1024)
+        subprocess.run(
+            [mkfs, "-q", "-F", "-O", "^has_journal", str(ws_tpl)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
     return rootfs, initrd
 
 
@@ -196,7 +209,22 @@ def create_live_snapshot(fc_bin: Path, snap_dir: Path, rootfs: Path, initrd: Pat
                     },
                 )
                 if st >= 300:
-                    raise RuntimeError(f"drives failed ({st}): {body}")
+                    raise RuntimeError(f"drives/rootfs failed ({st}): {body}")
+                ws_tpl = snap_dir / "ws_template.ext4"
+                if ws_tpl.is_file():
+                    st, body = _fc_api(
+                        sock,
+                        "PUT",
+                        "/drives/ws",
+                        {
+                            "drive_id": "ws",
+                            "path_on_host": str(ws_tpl),
+                            "is_root_device": False,
+                            "is_read_only": False,
+                        },
+                    )
+                    if st >= 300:
+                        raise RuntimeError(f"drives/ws failed ({st}): {body}")
                 t_start = time.perf_counter()
                 st, body = _fc_api(sock, "PUT", "/actions", {"action_type": "InstanceStart"})
                 if st >= 300:

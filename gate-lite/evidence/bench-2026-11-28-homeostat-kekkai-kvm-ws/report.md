@@ -50,4 +50,29 @@ Measured inside `Orchestrator` with `FirecrackerSnapRunner` (`cpuset="0-1"`, `sm
 | **`rw_10kb_ws`** (`cp data.bin copy.bin`, `rw=True`) | `10 KiB` in / `20 KiB` out | `1,270.81 ms` | **`1,651.98 ms`** | `1,829.19 ms` | Exact host writeback + deletions + `.git` excluded + dual Rust `0.5.3` CPR `0.5` `TRUSTED` |
 | **`rw_64kb_ws`** (`cp data.bin copy.bin`, `rw=True`) | `64 KiB` in / `128 KiB` out | `7,359.87 ms` | **`7,901.79 ms`** | `8,842.33 ms` | Bounded `<= 2 MiB` / `<= 128` files; traversal & symlinks rejected fail-closed |
 
-- **Physical Bottleneck Identified:** Firecracker's emulated 16550 UART caps framed hex `ttyS0` workspace throughput at `~40 KB/s` (`~46 ms/KiB`). Framed `ttyS0` is ideal for zero-module, zero-host-mount micro-workspaces (`<= 16 KiB` configs/scripts/patches). For multi-MB repository builds inside Tier 3 KVM, the next architectural tier is an ephemeral `virtio-blk` ext4 overlay drive (`mkfs.ext4 -d` / `debugfs`) operating at host RAM/NVMe DMA speed while preserving zero `virtiofs` host-mount exposure.
+- **Physical Bottleneck Identified:** Firecracker's emulated 16550 UART caps framed hex `ttyS0` workspace throughput at `~40 KB/s` (`~46 ms/KiB`).
+
+---
+
+## 4. Phase 2 Upgrade — Ephemeral `virtio-blk` ext4 Overlay Drive (`vmlinux-6.1.155`, 80.56× Speedup)
+
+Switched `minimal-v1` to Firecracker `v1.15`'s official microVM kernel (`vmlinux-6.1.155`, built-in `virtio_blk` + `ext4` + `devtmpfs`, cold boot **`140.79 ms`**, `LoadSnapshot` restore **`4.21 ms` p50** / `3.95 ms` min) with a `64 MiB` sparse `ws_template.ext4` (`/dev/vdb`). Per-slot execution builds an ephemeral journal-less ext4 image in `/dev/shm` (`mkfs.ext4 -O ^has_journal -d`), swaps `/dev/vdb` via `PATCH /drives/ws` before resuming, mounts `MS_RDONLY` (`rw=False`) or RW (`rw=True`) inside the guest, unmounts cleanly on exit, and extracts via `debugfs rdump` (auto-selected when workspace `> 4 KiB`; framed `ttyS0` kept for tiny `<= 4 KiB` workspaces):
+
+| Workload (`cpuset="0-1"`, `smt_isolated=True`, N=5) | Framed `ttyS0` p50 | `virtio-blk` ext4 p50 (min) | Speedup |
+| :--- | ---: | ---: | ---: |
+| **`stateless_kvm`** (`/bin/uname -s -r -m`) | `115.29 ms` | **`86.25 ms`** (`83.89 ms`) | **1.34×** |
+| **`ro_10kb_ws`** (`wc -c`, kernel `MS_RDONLY` enforced) | `576.53 ms` | **`88.20 ms`** (`74.08 ms`) | **6.54×** |
+| **`rw_10kb_ws`** (`10 KiB` in + `20 KiB` out) | `1,651.98 ms` | **`97.62 ms`** (`94.30 ms`) | **16.92×** |
+| **`rw_64kb_ws`** (`64 KiB` in + `128 KiB` out) | `7,901.79 ms` | **`98.09 ms`** (`74.89 ms`) | **80.56×** |
+| **`rw_4mb_ws`** (**4 MiB** in + **8 MiB** out = **12 MiB**) | *(~500 s projected)* | **`131.70 ms`** (`129.74 ms`) | **>3,800×** |
+
+---
+
+## 5. Cross-Session Agent Automation Gate (`mandala-ctl preflight --live-sangha`)
+
+Added `mandala-ctl preflight` (`mandala.preflight.v1`) unifying Lakshmi homeostasis (`exit 4` critical load-shed), live Sangha Group Chat leases (`exit 3` `OccupiedScopeError` reading `~/.local/state/sangha/ide_chat.db` read-only in **`0.60 ms`**, with HTTP `/api/chat/roster` fallback), strict `pre_command` + `--kekkai-auto` (`exit 2` policy/neural deny), and homeostatic runner routing in a single machine-parseable JSON call:
+
+| Measurement (N=10 cold CLI) | Before (HTTP `/api/chat/roster`) | After (SQLite RO `ide_chat.db`) | Speedup |
+| :--- | ---: | ---: | ---: |
+| **`mandala-ctl preflight --strict --live-sangha`** | `960.77 ms` p50 (timed out under load) | **`101.02 ms`** p50 (`95.58 ms` min; `0.60 ms` lease read) | **9.51×** |
+
