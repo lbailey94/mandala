@@ -22,7 +22,7 @@ from typing import Any
 
 DEFAULT_SANGHA_URL = os.environ.get("MANDALA_SANGHA_URL", "http://127.0.0.1:8787")
 DEFAULT_SANGHA_DB = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "sangha" / "ide_chat.db"
-DEFAULT_REPO_ROOT = os.environ.get("MANDALA_REPOS_ROOT", "/home/lucas/Desktop/front burner/repos")
+DEFAULT_REPO_ROOT = os.environ.get("MANDALA_REPOS_ROOT", str(Path.home() / "Desktop" / "front burner" / "repos"))
 
 
 def _parse_expires_epoch(val: Any) -> int | None:
