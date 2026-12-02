@@ -1,0 +1,56 @@
+{
+  "schema": "mandala.soak_m10.v1",
+  "ok": true,
+  "completed_cycles": 100,
+  "failed_cycles": 0,
+  "failures": [],
+  "concurrency": 4,
+  "wall_seconds": 12.27,
+  "throughput_cycles_per_sec": 8.15,
+  "latency_ms": {
+    "p50": 423.1,
+    "p95": 1000.89,
+    "max": 1330.66,
+    "q1_p50": 426.62,
+    "q4_p50": 354.76
+  },
+  "by_kind_p50_ms": {
+    "git_commit": 425.55,
+    "python3_unittest": 637.57,
+    "rw_virtio_blk_16k": 355.18,
+    "stateless_uname": 317.19
+  },
+  "m9_billing": {
+    "verified": true,
+    "reconciled": true,
+    "bundles_verified": 100,
+    "dual_verified_count": 100,
+    "expected_usd_minor": 2000,
+    "reconstructed_grand_totals": {
+      "USD": 2000
+    },
+    "rail_totals": {
+      "x402": {
+        "USD": 1000
+      },
+      "invoice": {
+        "USD": 1000
+      }
+    },
+    "statement_sha256": "sha256:b85d4a8616dd92ddd714582c84ce098132f5ee6d6897bdadc96ce176c1871e20"
+  },
+  "host_drift": {
+    "zero_host_drift": true,
+    "checks": {
+      "shm_leaked_dirs": 0,
+      "tmp_leaked_dirs": 0,
+      "orphan_firecracker_pids": [],
+      "fd_delta": 0,
+      "rss_delta_kb": 4032,
+      "snapshot_digests_unchanged": true,
+      "kvm_still_rw": true
+    },
+    "before_rss_kb": 42216,
+    "after_rss_kb": 46248
+  }
+}

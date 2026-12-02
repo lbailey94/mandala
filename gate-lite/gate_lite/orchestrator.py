@@ -71,6 +71,11 @@ PROFILE_AUX_SERVICE_SHA256 = {
 _CPUSET_RE = re.compile(r"^[0-9]+(?:[-,][0-9]+)*$")
 PROFILE_BWRAP_SHA256 = "sha256:e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71"
 PROFILE_JQ_SHA256 = "sha256:59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566"
+# Reviewed Ubuntu 24.04 security-patched jq digests (1.7.1-3ubuntu0.24.04.1 & .3)
+PROFILE_JQ_REVIEWED_SHA256S = frozenset({
+    PROFILE_JQ_SHA256,
+    "sha256:db2438d431415bf932146d36a202e89a1d34650b383dfa86bd5a9e7189dfcdd5",
+})
 PROFILE_ID_LANDLOCK = "urn:mandala:runner-profile:landlock-wm-v1"
 PROFILE_WRAPPER_LANDLOCK_SHA256 = "sha256:5ab3e88b48b29de63ba891417800a751ae45152209d4ae6bb12696c8f926b8b8"
 PROFILE_ID_LANDLOCK_DIRECT = "urn:mandala:runner-profile:landlock-wm-direct-v1"
@@ -629,13 +634,21 @@ class SandboxRunner:
             return (("jq", PROFILE_JQ_SHA256),)
         return (("bwrap", PROFILE_BWRAP_SHA256), ("jq", PROFILE_JQ_SHA256))
 
+    @staticmethod
+    def _dep_digest_allowed(name: str, observed: str, expected: str) -> bool:
+        if observed == expected:
+            return True
+        if name == "jq" and expected == PROFILE_JQ_SHA256 and observed in PROFILE_JQ_REVIEWED_SHA256S:
+            return True
+        return False
+
     def _dependencies_match(self) -> bool:
         for name, expected in self._deps_for_digest():
             path = shutil.which(name)
             if not path:
                 return False
             try:
-                if self._digest(path) != expected:
+                if not self._dep_digest_allowed(name, self._digest(path), expected):
                     return False
             except OSError:
                 return False
@@ -676,7 +689,7 @@ class SandboxRunner:
                     code="runner_dependency_unavailable", expected=expected, found="unavailable",
                     action=f"restore the reviewed {name} executable and retry",
                 ) from exc
-            if dependency_digest != expected:
+            if not self._dep_digest_allowed(name, dependency_digest, expected):
                 raise RunnerProfileError(
                     f"runner dependency identity mismatch: {name}", code="runner_dependency_mismatch",
                     expected=expected, found=dependency_digest,
@@ -965,7 +978,7 @@ class FirecrackerSnapRunner(SandboxRunner):
         if not jq_path:
             return False
         try:
-            if self._digest(jq_path) != PROFILE_JQ_SHA256:
+            if not self._dep_digest_allowed("jq", self._digest(jq_path), PROFILE_JQ_SHA256):
                 return False
         except OSError:
             return False
@@ -2347,8 +2360,28 @@ class Orchestrator:
         slot = self._authorized_slot(tenant_id, slot_id)
         pass_record = self.registry.get_pass(slot["pass_id"]) or {}
         cap = pass_record.get("spend_cap")
-        if cap and (currency != cap.get("currency") or minor > int(cap.get("minor", 0))):
-            raise ValueError(f"spend cap exceeded: {minor} {currency} > {cap}")
+        if cap:
+            cap_currency = cap.get("currency")
+            cap_minor = int(cap.get("minor", 0))
+            if currency != cap_currency:
+                raise ValueError(f"spend cap currency mismatch: {currency} != {cap_currency}")
+            prior_settled = 0
+            task_id = slot.get("task_id") or self.task_id_for(slot_id)
+            receipt_path = self.receipts_dir / f"{task_id}.json" if task_id else None
+            prior_receipts = (
+                json.loads(receipt_path.read_text(encoding="utf-8")).get("receipts", [])
+                if receipt_path is not None and receipt_path.exists()
+                else []
+            )
+            for rec in prior_receipts:
+                if rec.get("type") == "settlement":
+                    amt = rec.get("body", {}).get("amount", {})
+                    if amt.get("currency") == currency:
+                        prior_settled += int(amt.get("minor", 0))
+            if minor < 0 or (prior_settled + minor) > cap_minor:
+                raise ValueError(
+                    f"spend cap exceeded: {prior_settled + minor} {currency} (prior={prior_settled} + {minor}) > {cap}"
+                )
 
         if gated_on_delivery:
             # Settlement may run in a fresh CLI process. Recover the latest
