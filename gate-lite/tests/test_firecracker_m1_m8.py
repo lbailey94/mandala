@@ -363,7 +363,7 @@ class TestLiveFirecrackerM1toM8Matrix(unittest.TestCase):
             "init_cmd = open('/proc/1/cmdline', 'rb').read().decode('utf-8', 'replace').replace('\\x00', ' ').strip(); "
             "print(json.dumps({"
             "'kvm_exists': os.path.exists('/dev/kvm'), "
-            "'host_home_exists': os.path.exists('/home/lucas'), "
+            f"'host_home_exists': os.path.exists({str(Path.home())!r}), "
             "'shadow_exists': os.path.exists('/etc/shadow'), "
             "'pid1': init_cmd, "
             "'release': platform.release()"

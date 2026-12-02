@@ -352,6 +352,9 @@ class TestCliCommandAndControlPlane(unittest.TestCase):
             self.assertEqual(hw_claims[0]["scope"], "/resource/colab/clmc428")
 
             set_lak(0.58, 0.25)  # conserve regime
+            from gate_lite.sangha_bridge import DEFAULT_REPO_ROOT  # noqa: PLC0415
+
+            repo_root = Path(DEFAULT_REPO_ROOT)
             with patch("gate_lite.sangha_bridge.DEFAULT_SANGHA_DB", db_path):
                 # Exit 0: disjoint repo + safe payload + kekkai-auto skips Huginn-3 in conserve
                 rc, out, _ = _run_ctl(
@@ -360,7 +363,7 @@ class TestCliCommandAndControlPlane(unittest.TestCase):
                         "--agent",
                         "@session3",
                         "--rw",
-                        "/home/lucas/Desktop/front burner/repos/MANDALA_OS",
+                        str(repo_root / "MANDALA_OS"),
                         "--payload-ref",
                         "echo ok",
                         "--strict",
@@ -384,7 +387,7 @@ class TestCliCommandAndControlPlane(unittest.TestCase):
                         "--agent",
                         "@session3",
                         "--rw",
-                        "/home/lucas/Desktop/front burner/repos/VALKYRIE/train.py",
+                        str(repo_root / "VALKYRIE" / "train.py"),
                         "--live-sangha",
                         "--lakshmi-dir",
                         str(lak),
@@ -403,7 +406,7 @@ class TestCliCommandAndControlPlane(unittest.TestCase):
                         "--agent",
                         "2c763856",
                         "--rw",
-                        "/home/lucas/Desktop/front burner/repos/VALKYRIE/train.py",
+                        str(repo_root / "VALKYRIE" / "train.py"),
                         "--live-sangha",
                         "--lakshmi-dir",
                         str(lak),
