@@ -871,6 +871,77 @@ class LandlockRunner(SandboxRunner):
         super().__init__(runner_path, sandbox_class=sandbox_class)
 
 
+_STAT_DIGEST_CACHE_MAX_ENTRIES = 256
+
+
+def _digest_cache_path() -> Path | None:
+    if (os.environ.get("MANDALA_NO_DIGEST_CACHE") or "").strip().lower() in ("1", "true", "yes"):
+        return None
+    explicit = (os.environ.get("MANDALA_DIGEST_CACHE_PATH") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".cache" / "mandala" / "provenance-digest-cache.json"
+
+
+def stat_cached_sha256_file(path: str | Path, *, digest_fn=None) -> str:
+    """Return `sha256:<hex>` validated against (dev, ino, size, mtime_ns, ctime_ns).
+
+    Any content edit, permission change, or timestamp mutation changes `ctime_ns`/stat
+    and immediately forces a fresh SHA-256 recomputation.
+    """
+    p = Path(path).expanduser()
+    resolved = str(p.resolve())
+    st = os.stat(resolved)
+    stat_sig = [int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns)]
+
+    cache_p = _digest_cache_path()
+    cache_data: dict = {}
+    if cache_p is not None:
+        try:
+            if cache_p.is_file():
+                loaded = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cache_data = loaded
+                    ent = cache_data.get(resolved)
+                    if (
+                        isinstance(ent, dict)
+                        and ent.get("stat") == stat_sig
+                        and isinstance(ent.get("sha256"), str)
+                        and ent["sha256"].startswith("sha256:")
+                        and len(ent["sha256"]) == 71
+                    ):
+                        return ent["sha256"]
+        except Exception:
+            cache_data = {}
+
+    if digest_fn is not None:
+        digest = digest_fn(resolved)
+    else:
+        h = hashlib.sha256()
+        with open(resolved, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        digest = f"sha256:{h.hexdigest()}"
+
+    if cache_p is not None:
+        try:
+            cache_p.parent.mkdir(parents=True, exist_ok=True)
+            cache_data[resolved] = {"stat": stat_sig, "sha256": digest, "ts": int(time.time())}
+            if len(cache_data) > _STAT_DIGEST_CACHE_MAX_ENTRIES:
+                ordered = sorted(
+                    cache_data.items(),
+                    key=lambda kv: int((kv[1] or {}).get("ts") or 0) if isinstance(kv[1], dict) else 0,
+                )
+                cache_data = dict(ordered[-_STAT_DIGEST_CACHE_MAX_ENTRIES:])
+            tmp = cache_p.with_suffix(cache_p.suffix + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(cache_data, separators=(",", ":")), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, cache_p)
+        except Exception:
+            pass
+    return digest
+
+
 class FirecrackerSnapRunner(SandboxRunner):
     """Jasmine-inspired Firecracker snapshot microVM runner (`microvm-fc`).
 
@@ -915,7 +986,7 @@ class FirecrackerSnapRunner(SandboxRunner):
         self._expected_image_digests = dict(expected_image_digests) if expected_image_digests else None
         self._expected_firecracker_sha256 = expected_firecracker_sha256
         self._fc_bin: str | None = None
-        self._digest_cache: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+        self._digest_cache: dict[str, tuple[tuple[int, int, int, int, int], str]] = {}
         self._fc_api_exec_mod = None
 
         if (
@@ -950,11 +1021,11 @@ class FirecrackerSnapRunner(SandboxRunner):
 
     def _digest_stat_cached(self, path: str) -> str:
         st = os.stat(path)
-        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         cached = self._digest_cache.get(path)
         if cached is not None and cached[0] == key:
             return cached[1]
-        digest = self._digest(path)
+        digest = stat_cached_sha256_file(path, digest_fn=self._digest)
         self._digest_cache[path] = (key, digest)
         return digest
 
@@ -983,7 +1054,7 @@ class FirecrackerSnapRunner(SandboxRunner):
             return False
         if self._expected_firecracker_sha256:
             try:
-                if self._digest(fc_bin) != self._expected_firecracker_sha256:
+                if self._digest_stat_cached(fc_bin) != self._expected_firecracker_sha256:
                     return False
             except OSError:
                 return False
@@ -992,7 +1063,7 @@ class FirecrackerSnapRunner(SandboxRunner):
         if not jq_path:
             return False
         try:
-            if not self._dep_digest_allowed("jq", self._digest(jq_path), PROFILE_JQ_SHA256):
+            if not self._dep_digest_allowed("jq", self._digest_stat_cached(jq_path), PROFILE_JQ_SHA256):
                 return False
         except OSError:
             return False

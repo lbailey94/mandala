@@ -13,7 +13,7 @@ from typing import Any
 from continuity_receipt import canonical_bytes, sha256_prefixed
 
 from gate_lite.dual_verify import discover_rust_verifier, verify_bundle_dual
-from gate_lite.orchestrator import FirecrackerSnapRunner, Orchestrator
+from gate_lite.orchestrator import FirecrackerSnapRunner, Orchestrator, stat_cached_sha256_file
 
 KVM_EXEC_SCHEMA = "mandala.kvm_exec.v1"
 GATE_LITE_ROOT = Path(__file__).resolve().parents[1]
@@ -223,12 +223,15 @@ def run_kvm_exec(
 
     if not os.environ.get("MANDALA_FC_BIN") and not shutil.which("firecracker"):
         os.environ["MANDALA_FC_BIN"] = str(fc_bin)
-    digests = {name: _sha256_file(snap_dir / name) for name in REQUIRED_SNAP_FILES}
+    digests = {
+        name: stat_cached_sha256_file(snap_dir / name, digest_fn=lambda p: _sha256_file(Path(p)))
+        for name in REQUIRED_SNAP_FILES
+    }
     runner = _CapturingFirecrackerSnapRunner(
         str(FC_WRAPPER),
         snapshot_dir=snap_dir,
         expected_image_digests=digests,
-        expected_firecracker_sha256=_sha256_file(fc_bin),
+        expected_firecracker_sha256=stat_cached_sha256_file(fc_bin, digest_fn=lambda p: _sha256_file(Path(p))),
         wall_timeout_s=timeout_s,
     )
 
