@@ -226,6 +226,7 @@ def main(argv=None) -> int:
     homeostat_cmd.add_argument("--lakshmi-dir", default=None)
     homeostat_cmd.add_argument("--resolve-runner", action="store_true", help="resolve concrete executable path for recommended tier")
     homeostat_cmd.add_argument("--prefer-kvm", action="store_true", help="prefer firecracker-snap-v1 when optimal and KVM ready")
+    homeostat_cmd.add_argument("--require-kvm", action="store_true", help="require firecracker-snap-v1 fail-closed (exit 5 if KVM unavailable)")
 
     shell_cmd = sub.add_parser("shell", help="Emit unified mandala.shell.v1 CLI estate snapshot (zero GUI)")
     shell_cmd.add_argument("--lakshmi-dir", default=None)
@@ -269,11 +270,13 @@ def main(argv=None) -> int:
     pf.add_argument("--strict", action="store_true", help="enable strict pre_command policy (credentials, side-channels, RCE)")
     pf.add_argument("--kekkai-auto", action="store_true", help="consult Huginn-3 only when homeostat allows (skips in conserve/critical)")
     pf.add_argument("--kekkai-enforce", action="store_true", help="exit 2 on calibrated high-confidence Huginn-3 veto")
+    pf.add_argument("--kekkai-trinity", action="store_true", help="screen payload fail-closed via live 3-organ wm-kekkai-trinity shell CLI (exit 2 on veto/unavailable)")
     pf.add_argument("--live-sangha", action="store_true", help="fetch live leases from Sangha Group Chat (:8787/api/chat/roster)")
     pf.add_argument("--sangha-url", default=None, help=f"override Sangha Group Chat base URL (default {DEFAULT_SANGHA_URL})")
     pf.add_argument("--claims-json", default=None, help="optional JSON file of additional Sangha claims")
     pf.add_argument("--lakshmi-dir", default=None, help="override Lakshmi mirror dir")
     pf.add_argument("--prefer-kvm", action="store_true", help="prefer firecracker-snap-v1 in optimal regime when KVM snapshot ready")
+    pf.add_argument("--require-kvm", action="store_true", help="require firecracker-snap-v1 fail-closed (exit 5 if KVM/snapshot unavailable)")
     pf.add_argument("--no-shed", action="store_true", help="downgrade instead of returning exit 4 on critical homeostasis")
     pf.add_argument("--allow-net", action="store_true")
 
@@ -301,8 +304,16 @@ def main(argv=None) -> int:
     # Stateless / read-only C2 commands run without requiring an Orchestrator state dir
     if args.cmd == "homeostat":
         out = evaluate_homeostat(args.lakshmi_dir)
-        if args.resolve_runner:
-            out["route"] = select_homeostatic_route(out, gate_lite_root=ROOT, prefer_kvm=args.prefer_kvm)
+        if args.resolve_runner or args.require_kvm:
+            out["route"] = select_homeostatic_route(
+                out,
+                gate_lite_root=ROOT,
+                prefer_kvm=args.prefer_kvm,
+                require_kvm=args.require_kvm,
+            )
+            if args.require_kvm and out["route"].get("selected_runner") != "firecracker-snap-v1":
+                print(json.dumps(out, indent=2))
+                return 5
         print(json.dumps(out, indent=2))
         return 4 if out["budget"]["shed_load"] else 0
 
@@ -401,7 +412,12 @@ def main(argv=None) -> int:
 
     if args.cmd == "preflight":
         hs = evaluate_homeostat(args.lakshmi_dir)
-        route = select_homeostatic_route(hs, gate_lite_root=ROOT, prefer_kvm=args.prefer_kvm)
+        route = select_homeostatic_route(
+            hs,
+            gate_lite_root=ROOT,
+            prefer_kvm=args.prefer_kvm,
+            require_kvm=args.require_kvm,
+        )
         out: dict = {
             "schema": "mandala.preflight.v1",
             "allowed": True,
@@ -410,6 +426,12 @@ def main(argv=None) -> int:
             "homeostat": hs,
             "route": route,
         }
+        if args.require_kvm and route.get("selected_runner") != "firecracker-snap-v1":
+            out["allowed"] = False
+            out["exit_code"] = 5
+            out["reason"] = "kvm_required_unavailable"
+            print(json.dumps(out, indent=2))
+            return 5
         if hs["budget"]["shed_load"] and not args.no_shed:
             out["allowed"] = False
             out["exit_code"] = 4
@@ -455,6 +477,17 @@ def main(argv=None) -> int:
                 out["denial"] = exc.as_dict()
                 print(json.dumps(out, indent=2))
                 return 2
+            if args.kekkai_trinity:
+                from gate_lite.kekkai_neural import _command_text, query_kekkai_trinity_shell  # noqa: PLC0415
+
+                kt = query_kekkai_trinity_shell(_command_text(plan), fail_closed=True)
+                out["kekkai_trinity"] = kt
+                if kt.get("veto") or kt.get("verdict") != "allow":
+                    out["allowed"] = False
+                    out["exit_code"] = 2
+                    out["reason"] = "kekkai_trinity_veto"
+                    print(json.dumps(out, indent=2))
+                    return 2
             run_kekkai = args.kekkai_enforce
             if args.kekkai_auto:
                 if hs["budget"].get("kekkai_mode") == "deterministic_only":

@@ -79,7 +79,7 @@ PROFILE_ID_BWRAP_LANDLOCK = "urn:mandala:runner-profile:bwrap-landlock-v1"
 PROFILE_WRAPPER_BWRAP_LANDLOCK_SHA256 = "sha256:96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841"
 PROFILE_ID_FC = "urn:mandala:runner-profile:firecracker-snap-v1"
 PROFILE_WRAPPER_FC_SHA256 = "sha256:b1ee8dd21d23b4eb91ab4b7870912001157530c890a74c37d4577520a4f8bbb9"
-PROFILE_FC_API_EXEC_SHA256 = "sha256:4068bad1e7d35d8500f43231488ec59d645e9cab09cdcebdaef70ca8dbba3e26"
+PROFILE_FC_API_EXEC_SHA256 = "sha256:f35c50bd05ffd57358263fcd3586c027548950af4a2c5a2e4a7f285f12ff076c"
 FC_REQUIRED_ARTIFACTS = ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
 GATE_CLASS = "gate-lite"
 BLOCKED_STATES = ("terminated", "expired", "denied", "frozen", "receipt_incomplete")
@@ -988,6 +988,13 @@ class FirecrackerSnapRunner(SandboxRunner):
             "snapshot_dir_name": Path(self._fc_snapshot_dir).name if self._fc_snapshot_dir else "unknown",
             "artifacts": observed,
         }
+        if self._fc_snapshot_dir:
+            tc_path = Path(self._fc_snapshot_dir) / "toolchain.ext4"
+            if tc_path.is_file():
+                try:
+                    meta["toolchain_ro_sha256"] = self._digest_stat_cached(str(tc_path))
+                except OSError:
+                    pass
         posture = self.side_channel_posture()
         if posture is not None:
             meta["side_channel_posture"] = posture

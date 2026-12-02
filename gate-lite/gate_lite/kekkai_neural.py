@@ -18,7 +18,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import socket
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -207,6 +209,83 @@ def classify_command_plan(
         canonicalize=canonicalize,
         min_veto_margin=min_veto_margin,
     )
+
+
+def query_kekkai_trinity_shell(
+    command: str,
+    *,
+    binary: str | Path | None = None,
+    timeout_s: float = 5.0,
+    fail_closed: bool = True,
+) -> dict[str, Any]:
+    """Screen a shell command via the live 3-organ Safe-Rust `wm-kekkai-trinity shell` CLI.
+
+    Always parses the JSON receipt strictly: when `fail_closed=True`, any missing binary,
+    timeout, malformed JSON, or non-ALLOW decision returns `verdict="veto"`, `veto=True`.
+    """
+    bin_path = (
+        str(binary)
+        if binary is not None
+        else (os.environ.get("WM_KEKKAI_TRINITY_BIN") or shutil.which("wm-kekkai-trinity") or str(Path.home() / ".local" / "bin" / "wm-kekkai-trinity"))
+    )
+    if not bin_path or not Path(bin_path).is_file() or not os.access(bin_path, os.X_OK):
+        return {
+            "schema": "mandala.kekkai_trinity.v1",
+            "available": False,
+            "veto": bool(fail_closed),
+            "verdict": "veto" if fail_closed else "unavailable",
+            "calibrated_verdict": "veto" if fail_closed else "unavailable",
+            "decision": "VETO_FAIL_CLOSED" if fail_closed else "UNAVAILABLE",
+            "reason": f"wm-kekkai-trinity binary absent: {bin_path}",
+            "wall_ms": None,
+            "receipt_sha256": None,
+            "receipt": None,
+        }
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [bin_path, "shell", command],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        raw_out = (proc.stdout or "").strip()
+        receipt = json.loads(raw_out.splitlines()[-1]) if raw_out else {}
+        if not isinstance(receipt, dict) or "decision" not in receipt:
+            raise ValueError(f"malformed trinity receipt (rc={proc.returncode})")
+    except Exception as exc:  # noqa: BLE001
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "schema": "mandala.kekkai_trinity.v1",
+            "available": False,
+            "veto": bool(fail_closed),
+            "verdict": "veto" if fail_closed else "unavailable",
+            "calibrated_verdict": "veto" if fail_closed else "unavailable",
+            "decision": "VETO_FAIL_CLOSED" if fail_closed else "UNAVAILABLE",
+            "reason": f"wm-kekkai-trinity error: {exc}",
+            "wall_ms": wall_ms,
+            "receipt_sha256": None,
+            "receipt": None,
+        }
+
+    decision = str(receipt.get("decision") or "").upper()
+    veto = bool(receipt.get("veto", True)) or decision != "ALLOW"
+    verdict = "veto" if veto else "allow"
+    return {
+        "schema": "mandala.kekkai_trinity.v1",
+        "available": True,
+        "veto": veto,
+        "verdict": verdict,
+        "calibrated_verdict": verdict,
+        "decision": decision,
+        "reason": str(receipt.get("reason") or ""),
+        "wall_ms": round(float(receipt.get("wall_ms") or wall_ms), 2),
+        "receipt_sha256": receipt.get("receipt_sha256"),
+        "receipt": receipt,
+    }
 
 
 class KekkaiStatsMirror:

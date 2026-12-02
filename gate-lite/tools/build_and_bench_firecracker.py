@@ -79,15 +79,21 @@ def build_busybox_images(snap_dir: Path) -> tuple[Path, Path]:
 
     with tempfile.TemporaryDirectory(prefix="mandala-fc-root-") as tmp:
         root = Path(tmp) / "root"
-        for sub in ("bin", "sbin", "dev", "proc", "sys", "tmp", "workspace"):
+        for sub in ("bin", "sbin", "dev", "proc", "sys", "tmp", "workspace", "usr", "etc"):
             (root / sub).mkdir(parents=True, exist_ok=True)
+        os.symlink("/usr/lib", root / "lib")
+        os.symlink("/usr/lib64", root / "lib64")
+        (root / "etc" / "passwd").write_text("root:x:0:0:root:/tmp:/bin/sh\n", encoding="utf-8")
+        (root / "etc" / "group").write_text("root:x:0:\n", encoding="utf-8")
         bb_dst = root / "bin" / "busybox"
         shutil.copy2(busybox, bb_dst)
         bb_dst.chmod(0o755)
         for cmd in (
             "sh", "echo", "cat", "sleep", "mount", "poweroff", "ls", "uname", "id",
             "test", "pwd", "wc", "cp", "mv", "rm", "mkdir", "touch", "sed", "grep",
-            "head", "tail", "sha256sum", "sort", "tr", "cut", "find",
+            "head", "tail", "sha256sum", "sort", "tr", "cut", "find", "env", "diff",
+            "true", "false", "printf", "dd", "stat", "df", "free", "ps", "kill",
+            "ip", "ifconfig", "ping", "wget", "nc",
         ):
             os.symlink("busybox", root / "bin" / cmd)
 
@@ -158,6 +164,138 @@ def build_busybox_images(snap_dir: Path) -> tuple[Path, Path]:
     return rootfs, initrd
 
 
+def _collect_ldd_deps(binaries: list[Path]) -> set[Path]:
+    deps: set[Path] = set()
+    for bin_path in binaries:
+        if not bin_path.is_file():
+            continue
+        res = subprocess.run(["ldd", str(bin_path)], capture_output=True, text=True, check=False)
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            cand = None
+            if "=>" in parts:
+                idx = parts.index("=>")
+                if idx + 1 < len(parts) and parts[idx + 1].startswith("/"):
+                    cand = parts[idx + 1]
+            elif parts and parts[0].startswith("/"):
+                cand = parts[0]
+            if cand and Path(cand).exists():
+                deps.add(Path(cand))
+    return deps
+
+
+def build_toolchain_image(snap_dir: Path, size_mib: int = 128) -> Path:
+    """Build a shared read-only ext4 toolchain image (python3 + git) mounted at /usr (/dev/vdc)."""
+    mkfs = shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"
+    py_bin = Path(shutil.which("python3") or "/usr/bin/python3").resolve()
+    git_bin = Path(shutil.which("git") or "/usr/bin/git").resolve()
+    if not py_bin.is_file() or not git_bin.is_file():
+        raise FileNotFoundError(f"python3 ({py_bin}) and git ({git_bin}) are required for toolchain.ext4")
+
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    py_stdlib = Path("/usr/lib") / py_ver
+    if not py_stdlib.is_dir():
+        raise FileNotFoundError(f"python stdlib directory not found: {py_stdlib}")
+
+    tc_img = snap_dir / "toolchain.ext4"
+    exclude_dirs = {
+        "__pycache__",
+        "test",
+        "tests",
+        "idlelib",
+        "tkinter",
+        "turtledemo",
+        "ensurepip",
+        "venv",
+        "pydoc_data",
+    }
+
+    with tempfile.TemporaryDirectory(prefix="mandala-fc-tc-") as tmp:
+        stage = Path(tmp) / "usr"
+        for sub in ("bin", "lib", "lib64", "lib/x86_64-linux-gnu", "share/git-core/templates"):
+            (stage / sub).mkdir(parents=True, exist_ok=True)
+
+        # Copy python3 and git binaries
+        dst_py = stage / "bin" / py_bin.name
+        shutil.copy2(py_bin, dst_py)
+        dst_py.chmod(0o755)
+        if py_bin.name != "python3":
+            os.symlink(py_bin.name, stage / "bin" / "python3")
+        if py_bin.name != py_ver and not (stage / "bin" / py_ver).exists():
+            os.symlink(py_bin.name, stage / "bin" / py_ver)
+
+        dst_git = stage / "bin" / "git"
+        shutil.copy2(git_bin, dst_git)
+        dst_git.chmod(0o755)
+
+        # Copy trimmed Python stdlib + lib-dynload
+        dst_stdlib = stage / "lib" / py_ver
+        dynload_sos: list[Path] = []
+        for cur_root, dirs, files in os.walk(py_stdlib):
+            cur_p = Path(cur_root)
+            rel_dir = cur_p.relative_to(py_stdlib)
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in exclude_dirs and not d.startswith("config-")
+            ]
+            out_dir = dst_stdlib / rel_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for fname in sorted(files):
+                if fname.endswith((".pyc", ".pyo")):
+                    continue
+                src_f = cur_p / fname
+                if src_f.is_symlink() or not src_f.is_file():
+                    continue
+                shutil.copy2(src_f, out_dir / fname)
+                if fname.endswith(".so"):
+                    dynload_sos.append(src_f)
+
+        # Copy all transitive shared library dependencies (including ld-linux)
+        ldd_paths = _collect_ldd_deps([py_bin, git_bin, *dynload_sos])
+        for lib_p in sorted(ldd_paths):
+            real_lib = lib_p.resolve()
+            # Map /lib/... or /usr/lib/... -> stage/lib/..., /lib64/... -> stage/lib64/...
+            s_lib = str(lib_p)
+            if s_lib.startswith("/usr/"):
+                rel_s = s_lib[len("/usr/") :]
+            elif s_lib.startswith("/"):
+                rel_s = s_lib[1:]
+            else:
+                continue
+            dst_lib = stage / rel_s
+            dst_lib.parent.mkdir(parents=True, exist_ok=True)
+            if not dst_lib.exists():
+                shutil.copy2(real_lib, dst_lib)
+                dst_lib.chmod(0o755)
+
+        # Pre-compile .pyc bytecode into the read-only toolchain so python3 -m unittest avoids cold parsing
+        subprocess.run(
+            [str(py_bin), "-m", "compileall", "-q", "-f", "-d", f"/usr/lib/{py_ver}", str(dst_stdlib)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        # Ensure /lib64/ld-linux-x86-64.so.2 exists inside stage/lib64
+        ld_linux = Path("/lib64/ld-linux-x86-64.so.2")
+        dst_ld = stage / "lib64" / "ld-linux-x86-64.so.2"
+        if ld_linux.exists() and not dst_ld.exists():
+            shutil.copy2(ld_linux.resolve(), dst_ld)
+            dst_ld.chmod(0o755)
+
+        if tc_img.exists():
+            tc_img.unlink()
+        with tc_img.open("wb") as fh:
+            fh.truncate(size_mib * 1024 * 1024)
+        subprocess.run(
+            [mkfs, "-q", "-F", "-O", "^has_journal", "-d", str(stage), str(tc_img)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    return tc_img
+
+
 def create_live_snapshot(fc_bin: Path, snap_dir: Path, rootfs: Path, initrd: Path) -> dict:
     kernel = snap_dir / "kernel.bin"
     vmstate = snap_dir / "vmstate.snap"
@@ -172,6 +310,7 @@ def create_live_snapshot(fc_bin: Path, snap_dir: Path, rootfs: Path, initrd: Pat
         with log_out.open("wb") as ser_fh:
             proc = subprocess.Popen(
                 [str(fc_bin), "--api-sock", str(sock), "--id", "mandala-snap-builder"],
+                cwd=str(tmp),
                 stdout=ser_fh,
                 stderr=subprocess.PIPE,
             )
@@ -225,6 +364,29 @@ def create_live_snapshot(fc_bin: Path, snap_dir: Path, rootfs: Path, initrd: Pat
                     )
                     if st >= 300:
                         raise RuntimeError(f"drives/ws failed ({st}): {body}")
+                tc_img = snap_dir / "toolchain.ext4"
+                if tc_img.is_file():
+                    st, body = _fc_api(
+                        sock,
+                        "PUT",
+                        "/drives/toolchain",
+                        {
+                            "drive_id": "toolchain",
+                            "path_on_host": str(tc_img),
+                            "is_root_device": False,
+                            "is_read_only": True,
+                        },
+                    )
+                    if st >= 300:
+                        raise RuntimeError(f"drives/toolchain failed ({st}): {body}")
+                st, body = _fc_api(
+                    sock,
+                    "PUT",
+                    "/vsock",
+                    {"guest_cid": 3, "uds_path": "vsock.sock"},
+                )
+                if st >= 300:
+                    raise RuntimeError(f"vsock failed ({st}): {body}")
                 t_start = time.perf_counter()
                 st, body = _fc_api(sock, "PUT", "/actions", {"action_type": "InstanceStart"})
                 if st >= 300:
@@ -286,6 +448,7 @@ def bench_snapshot_restore(fc_bin: Path, snap_dir: Path, runs: int = 10) -> dict
             sock = Path(tmp) / "fc.sock"
             proc = subprocess.Popen(
                 [str(fc_bin), "--api-sock", str(sock), "--id", f"mandala-res-{i}"],
+                cwd=str(tmp),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
@@ -334,6 +497,7 @@ def main() -> int:
         default=str(Path.home() / ".local" / "share" / "mandala" / "fc-snapshots" / "minimal-v1"),
     )
     ap.add_argument("--runs", type=int, default=10)
+    ap.add_argument("--no-toolchain", action="store_true", help="skip building shared read-only toolchain.ext4")
     args = ap.parse_args()
 
     snap_dir = Path(args.snap_dir).expanduser()
@@ -346,15 +510,23 @@ def main() -> int:
         return 1
 
     rootfs, initrd = build_busybox_images(snap_dir)
+    if args.no_toolchain:
+        (snap_dir / "toolchain.ext4").unlink(missing_ok=True)
+    else:
+        build_toolchain_image(snap_dir)
     boot_info = create_live_snapshot(fc_bin, snap_dir, rootfs, initrd)
     restore_info = bench_snapshot_restore(fc_bin, snap_dir, runs=args.runs)
     digests = {
         name: _sha256(snap_dir / name)
         for name in ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
     }
+    if (snap_dir / "toolchain.ext4").is_file():
+        digests["toolchain.ext4"] = _sha256(snap_dir / "toolchain.ext4")
     report = {
         "firecracker_sha256": _sha256(fc_bin),
         "snapshot_dir_name": snap_dir.name,
+        "vsock_enabled": True,
+        "toolchain_ro_enabled": (snap_dir / "toolchain.ext4").is_file(),
         "boot": boot_info,
         "restore": restore_info,
         "digests": digests,

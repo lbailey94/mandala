@@ -58,11 +58,39 @@ def resolve_runner_executable(runner_id: str, gate_lite_root: Path) -> str | Non
     return str(cand)
 
 
+def kvm_readiness(gate_lite_root: Path) -> dict[str, Any]:
+    """Inspect bare-metal Firecracker KVM + snapshot + optional drive readiness."""
+    snap_dir = Path(
+        os.environ.get("MANDALA_FC_SNAPSHOT_DIR")
+        or (Path.home() / ".local" / "share" / "mandala" / "fc-snapshots" / "minimal-v1")
+    )
+    wrapper = (gate_lite_root / RUNNER_REL_MAP["firecracker-snap-v1"]).resolve()
+    missing: list[str] = []
+    fc_bin = os.environ.get("MANDALA_FC_BIN") or shutil.which("firecracker")
+    if not (fc_bin and Path(fc_bin).is_file() and os.access(fc_bin, os.X_OK)):
+        missing.append("firecracker_binary")
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        missing.append("/dev/kvm_rw")
+    if not (wrapper.is_file() and os.access(wrapper, os.X_OK)):
+        missing.append("mandala-sandbox-firecracker")
+    for art in ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap"):
+        if not (snap_dir / art).is_file():
+            missing.append(f"snapshot:{art}")
+    return {
+        "ready": len(missing) == 0,
+        "missing": missing,
+        "snapshot_dir": str(snap_dir),
+        "virtio_blk_ready": (snap_dir / "ws_template.ext4").is_file(),
+        "toolchain_ro_ready": (snap_dir / "toolchain.ext4").is_file(),
+    }
+
+
 def select_homeostatic_route(
     homeostat: dict[str, Any],
     *,
     gate_lite_root: Path,
     prefer_kvm: bool = False,
+    require_kvm: bool = False,
     fallback_runner_path: str | None = None,
     fallback_runner_id: str | None = None,
 ) -> dict[str, Any]:
@@ -72,6 +100,33 @@ def select_homeostatic_route(
     rec_id = str(budget.get("recommended_runner") or "landlock-wm-direct-v1")
     kekkai_mode = str(budget.get("kekkai_mode") or "advisory")
     shed_load = bool(budget.get("shed_load"))
+
+    if require_kvm:
+        kr = kvm_readiness(gate_lite_root)
+        fc_path = resolve_runner_executable("firecracker-snap-v1", gate_lite_root) if kr["ready"] else None
+        if fc_path:
+            return {
+                "regime": regime,
+                "selected_runner": "firecracker-snap-v1",
+                "runner_path": fc_path,
+                "kekkai_mode": kekkai_mode,
+                "shed_load": shed_load,
+                "recommended_concurrency": int(budget.get("recommended_concurrency") or 2),
+                "routed_by": "require_kvm",
+                "kvm_readiness": kr,
+                "reason": "hard KVM isolation enforced (--require-kvm)",
+            }
+        return {
+            "regime": regime,
+            "selected_runner": None,
+            "runner_path": None,
+            "kekkai_mode": kekkai_mode,
+            "shed_load": shed_load,
+            "recommended_concurrency": 0,
+            "routed_by": "require_kvm_failed",
+            "kvm_readiness": kr,
+            "reason": f"KVM required (--require-kvm) but unavailable: {', '.join(kr['missing'])}",
+        }
 
     candidates: list[str] = []
     if prefer_kvm and regime == "optimal":

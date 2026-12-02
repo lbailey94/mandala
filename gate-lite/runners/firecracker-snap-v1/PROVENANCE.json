@@ -7,8 +7,8 @@
   "receipt_package": "continuity-receipt==0.5.0",
   "dependencies": {
     "jq": "59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566",
-    "mandala-fc-api-exec.py": "4068bad1e7d35d8500f43231488ec59d645e9cab09cdcebdaef70ca8dbba3e26",
-    "mandala-guest-init.c": "94b5656f8393472cd5a5535e0c712c2b3c03c90d8cfa20d7fe394bc7b17bb926"
+    "mandala-fc-api-exec.py": "f35c50bd05ffd57358263fcd3586c027548950af4a2c5a2e4a7f285f12ff076c",
+    "mandala-guest-init.c": "c573fa4265f3086c826f652385790388e4e3fefab2dcf7838629afea6e44cfab"
   },
   "required_vm_artifacts": [
     "kernel.bin",
@@ -16,5 +16,9 @@
     "mem.snap",
     "vmstate.snap"
   ],
-  "publication_status": "snapshot microVM profile (live Firecracker 1.15.1 API-socket LoadSnapshot + static C execvp guest agent over ttyS0)"
+  "optional_vm_artifacts": [
+    "ws_template.ext4",
+    "toolchain.ext4"
+  ],
+  "publication_status": "snapshot microVM profile (live Firecracker 1.15.1 API-socket LoadSnapshot + native AF_VSOCK binary guest agent with ttyS0 fallback + RO toolchain.ext4)"
 }
