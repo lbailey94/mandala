@@ -9,6 +9,8 @@ import os
 import shutil
 import socket
 import socketserver
+import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -476,6 +478,149 @@ class TestLiveFirecrackerVsockEgress(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_live_kvm_unmodified_https_curl_git_urllib_over_connect_and_cpr(self):
+        """Zero-NIC KVM unmodified curl, git ls-remote/clone, and urllib work over HTTPS CONNECT + vsock:5253."""
+        if not shutil.which("openssl") or not shutil.which("git"):
+            self.skipTest("openssl and git required on host for ephemeral HTTPS git fixture")
+
+        with tempfile.TemporaryDirectory(prefix="mandala-https-fixture-") as fx_dir:
+            fx = Path(fx_dir)
+            cert_pem = fx / "cert.pem"
+            key_pem = fx / "key.pem"
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    str(key_pem),
+                    "-out",
+                    str(cert_pem),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # Build a real bare git repo served over dumb HTTPS (git update-server-info)
+            serve_root = fx / "www"
+            serve_root.mkdir()
+            (serve_root / "ok").write_text("VSOCK_HTTPS_OK\n", encoding="utf-8")
+            work_repo = fx / "work"
+            bare_repo = serve_root / "repo.git"
+            env_git = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Mandala",
+                "GIT_AUTHOR_EMAIL": "mandala@example.invalid",
+                "GIT_COMMITTER_NAME": "Mandala",
+                "GIT_COMMITTER_EMAIL": "mandala@example.invalid",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main", str(work_repo)], check=True, env=env_git)
+            (work_repo / "hello.txt").write_text("MANDALA_HTTPS_GIT_OK\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_repo), "add", "hello.txt"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(work_repo), "commit", "-q", "-m", "init"], check=True, env=env_git)
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(work_repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "clone", "-q", "--bare", str(work_repo), str(bare_repo)], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(bare_repo), "update-server-info"], check=True, env=env_git)
+
+            class _QuietDirHandler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=str(serve_root), **kwargs)
+
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+            class _TLSServer(socketserver.ThreadingTCPServer):
+                allow_reuse_address = True
+
+            srv = _TLSServer(("127.0.0.1", 0), _QuietDirHandler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+            try:
+                runner = self._build_runner()
+                allow_dest = f"127.0.0.1:{port}"
+                orch = Orchestrator(fx / "state", gate_id="kvm-https-dogfood", runner=runner)
+                orch.add_tenant("tenant-https", ["did:key:zHttps1"])
+                p_net = orch.pass_(
+                    "tenant-https",
+                    "did:key:zHttps1",
+                    policy={"mode": "default", "egress": [allow_dest]},
+                )
+                ws = orch.workspaces_dir / p_net["slot_id"]
+                shutil.copy2(cert_pem, ws / "test_ca.pem")
+
+                guest_code = (
+                    "import os, pathlib, ssl, subprocess, urllib.error, urllib.request\n"
+                    "assert [n for n in os.listdir('/sys/class/net') if n != 'lo'] == []\n"
+                    "ca = '/usr/share/ca-certificates/ca-certificates.crt'\n"
+                    "assert os.environ.get('SSL_CERT_FILE') == ca, os.environ.get('SSL_CERT_FILE')\n"
+                    "assert os.environ.get('CURL_CA_BUNDLE') == ca, os.environ.get('CURL_CA_BUNDLE')\n"
+                    "assert os.environ.get('GIT_SSL_CAINFO') == ca, os.environ.get('GIT_SSL_CAINFO')\n"
+                    "assert os.environ.get('GIT_EXEC_PATH') == '/usr/lib/git-core'\n"
+                    "assert pathlib.Path(ca).stat().st_size > 10000\n"
+                    "assert pathlib.Path('/etc/ssl/certs/ca-certificates.crt').stat().st_size > 10000\n"
+                    f"c_ok = subprocess.run(['/usr/bin/curl', '-fsS', '--cacert', '/workspace/test_ca.pem', 'https://127.0.0.1:{port}/ok'], capture_output=True, text=True, timeout=10)\n"
+                    "assert c_ok.returncode == 0 and 'VSOCK_HTTPS_OK' in c_ok.stdout, (c_ok.returncode, c_ok.stdout, c_ok.stderr)\n"
+                    "c_no = subprocess.run(['/usr/bin/curl', '-fsS', 'https://denied-https.example/x'], capture_output=True, text=True, timeout=10)\n"
+                    "assert c_no.returncode != 0, (c_no.returncode, c_no.stdout, c_no.stderr)\n"
+                    f"g_ls = subprocess.run(['/usr/bin/git', 'ls-remote', 'https://127.0.0.1:{port}/repo.git'], env={{**os.environ, 'GIT_SSL_CAINFO': '/workspace/test_ca.pem'}}, capture_output=True, text=True, timeout=15)\n"
+                    f"assert g_ls.returncode == 0 and '{head_sha}' in g_ls.stdout, (g_ls.returncode, g_ls.stdout, g_ls.stderr)\n"
+                    f"g_cl = subprocess.run(['/usr/bin/git', 'clone', '-q', 'https://127.0.0.1:{port}/repo.git', '/tmp/cloned'], env={{**os.environ, 'GIT_SSL_CAINFO': '/workspace/test_ca.pem'}}, capture_output=True, text=True, timeout=15)\n"
+                    "assert g_cl.returncode == 0, (g_cl.returncode, g_cl.stdout, g_cl.stderr)\n"
+                    "assert pathlib.Path('/tmp/cloned/hello.txt').read_text().strip() == 'MANDALA_HTTPS_GIT_OK'\n"
+                    "tctx = ssl.create_default_context(cafile='/workspace/test_ca.pem')\n"
+                    f"body = urllib.request.urlopen('https://127.0.0.1:{port}/ok', context=tctx, timeout=10).read().decode()\n"
+                    "assert 'VSOCK_HTTPS_OK' in body, body\n"
+                    "print('KVM_UNMODIFIED_HTTPS_DOGFOOD_OK')\n"
+                )
+                r1 = orch.exec_(
+                    "tenant-https",
+                    p_net["slot_id"],
+                    json.dumps({
+                        "program": "/usr/bin/python3",
+                        "args": ["-c", guest_code],
+                        "net": True,
+                        "egress": [allow_dest],
+                    }),
+                    token=p_net["token"],
+                )
+                self.assertEqual(r1["exit"], 0, r1)
+
+                term = orch.terminate("tenant-https", p_net["slot_id"])
+                bundle = orch.receipt(term["task_id"])
+                dual = verify_bundle_dual(bundle, require_rust=(discover_rust_verifier() is not None))
+                self.assertTrue(dual["trusted"], dual)
+                exec_rec = [r for r in bundle["receipts"] if r["type"] == "task.execution"][0]
+                eg = {e["destination"]: e for e in exec_rec["body"]["egress"]}
+                self.assertTrue(eg[allow_dest]["allowed"])
+                self.assertEqual(eg[allow_dest]["enforcer"], "vsock-proxy-allowlist")
+                self.assertGreater(eg[allow_dest]["bytes"], 0)
+                self.assertFalse(eg["denied-https.example:443"]["allowed"])
+                self.assertEqual(eg["denied-https.example:443"]["enforcer"], "vsock-proxy-allowlist")
+                self.assertEqual(eg["denied-https.example:443"]["denied_reason"], "not-in-allowlist")
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

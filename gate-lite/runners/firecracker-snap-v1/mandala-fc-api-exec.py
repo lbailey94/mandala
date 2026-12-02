@@ -50,6 +50,7 @@ OP_WS_SYNC = 0x06
 OP_PING = 0x07
 OP_SEED_RNG = 0x08
 OP_EGRESS_PROXY_ON = 0x09
+OP_SET_TIME = 0x0a
 
 RESP_OK = 0x80
 RESP_EXEC = 0x81
@@ -569,6 +570,15 @@ def exec_in_snapshot(
                     # X-Synthesis #066: inject 64B fresh host CSPRNG entropy before guest workload
                     _vsock_send_frame(vsock_conn, OP_SEED_RNG, os.urandom(64))
                     _vsock_expect_ok(vsock_conn, "SEED_RNG")
+
+                    # Sync guest CLOCK_REALTIME to host UTC so TLS cert validity uses live time
+                    now_ns = time.time_ns()
+                    _vsock_send_frame(
+                        vsock_conn,
+                        OP_SET_TIME,
+                        struct.pack("!QI", now_ns // 1_000_000_000, now_ns % 1_000_000_000),
+                    )
+                    _vsock_expect_ok(vsock_conn, "SET_TIME")
 
                     if egress_bridge_active:
                         _vsock_send_frame(

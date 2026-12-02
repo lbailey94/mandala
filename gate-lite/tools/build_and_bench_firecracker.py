@@ -85,6 +85,9 @@ def build_busybox_images(snap_dir: Path) -> tuple[Path, Path]:
         os.symlink("/usr/lib64", root / "lib64")
         (root / "etc" / "passwd").write_text("root:x:0:0:root:/tmp:/bin/sh\n", encoding="utf-8")
         (root / "etc" / "group").write_text("root:x:0:\n", encoding="utf-8")
+        (root / "etc" / "hosts").write_text("127.0.0.1 localhost\n", encoding="utf-8")
+        (root / "etc" / "ssl").mkdir(parents=True, exist_ok=True)
+        os.symlink("/usr/share/ca-certificates", root / "etc" / "ssl" / "certs")
         bb_dst = root / "bin" / "busybox"
         shutil.copy2(busybox, bb_dst)
         bb_dst.chmod(0o755)
@@ -184,11 +187,16 @@ def _collect_ldd_deps(binaries: list[Path]) -> set[Path]:
     return deps
 
 
-def build_toolchain_image(snap_dir: Path, size_mib: int = 128) -> Path:
-    """Build a shared read-only ext4 toolchain image (python3 + git) mounted at /usr (/dev/vdc)."""
+def build_toolchain_image(snap_dir: Path, size_mib: int = 160) -> Path:
+    """Build a shared read-only ext4 toolchain image (python3 + git + curl + CA bundle) mounted at /usr (/dev/vdc)."""
     mkfs = shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"
     py_bin = Path(shutil.which("python3") or "/usr/bin/python3").resolve()
     git_bin = Path(shutil.which("git") or "/usr/bin/git").resolve()
+    curl_cand = shutil.which("curl") or "/usr/bin/curl"
+    curl_bin = Path(curl_cand).resolve() if curl_cand and Path(curl_cand).is_file() else None
+    git_remote_http = Path("/usr/lib/git-core/git-remote-http")
+    git_http_fetch = Path("/usr/lib/git-core/git-http-fetch")
+    ca_bundle_src = Path("/etc/ssl/certs/ca-certificates.crt")
     if not py_bin.is_file() or not git_bin.is_file():
         raise FileNotFoundError(f"python3 ({py_bin}) and git ({git_bin}) are required for toolchain.ext4")
 
@@ -212,10 +220,19 @@ def build_toolchain_image(snap_dir: Path, size_mib: int = 128) -> Path:
 
     with tempfile.TemporaryDirectory(prefix="mandala-fc-tc-") as tmp:
         stage = Path(tmp) / "usr"
-        for sub in ("bin", "lib", "lib64", "lib/x86_64-linux-gnu", "share/git-core/templates"):
+        for sub in (
+            "bin",
+            "lib",
+            "lib64",
+            "lib/x86_64-linux-gnu",
+            "lib/git-core",
+            "share/git-core/templates",
+            "share/ca-certificates",
+        ):
             (stage / sub).mkdir(parents=True, exist_ok=True)
 
-        # Copy python3 and git binaries
+        # Copy python3, git, curl, git-remote-http(s), and CA bundle
+        extra_bins: list[Path] = []
         dst_py = stage / "bin" / py_bin.name
         shutil.copy2(py_bin, dst_py)
         dst_py.chmod(0o755)
@@ -227,6 +244,30 @@ def build_toolchain_image(snap_dir: Path, size_mib: int = 128) -> Path:
         dst_git = stage / "bin" / "git"
         shutil.copy2(git_bin, dst_git)
         dst_git.chmod(0o755)
+
+        if curl_bin is not None and curl_bin.is_file():
+            dst_curl = stage / "bin" / "curl"
+            shutil.copy2(curl_bin, dst_curl)
+            dst_curl.chmod(0o755)
+            extra_bins.append(curl_bin)
+
+        if git_remote_http.is_file():
+            dst_grh = stage / "lib" / "git-core" / "git-remote-http"
+            shutil.copy2(git_remote_http.resolve(), dst_grh)
+            dst_grh.chmod(0o755)
+            os.symlink("git-remote-http", stage / "lib" / "git-core" / "git-remote-https")
+            os.symlink("git-remote-http", stage / "lib" / "git-core" / "git-remote-ftp")
+            extra_bins.append(git_remote_http.resolve())
+        if git_http_fetch.is_file():
+            dst_ghf = stage / "lib" / "git-core" / "git-http-fetch"
+            shutil.copy2(git_http_fetch.resolve(), dst_ghf)
+            dst_ghf.chmod(0o755)
+            extra_bins.append(git_http_fetch.resolve())
+
+        if ca_bundle_src.is_file():
+            dst_ca = stage / "share" / "ca-certificates" / "ca-certificates.crt"
+            shutil.copy2(ca_bundle_src.resolve(), dst_ca)
+            dst_ca.chmod(0o644)
 
         # Copy trimmed Python stdlib + lib-dynload
         dst_stdlib = stage / "lib" / py_ver
@@ -250,8 +291,15 @@ def build_toolchain_image(snap_dir: Path, size_mib: int = 128) -> Path:
                 if fname.endswith(".so"):
                     dynload_sos.append(src_f)
 
-        # Copy all transitive shared library dependencies (including ld-linux)
-        ldd_paths = _collect_ldd_deps([py_bin, git_bin, *dynload_sos])
+        # Copy all transitive shared library dependencies (including ld-linux & libnss_files)
+        ldd_paths = _collect_ldd_deps([py_bin, git_bin, *extra_bins, *dynload_sos])
+        for nss_cand in (
+            Path("/lib/x86_64-linux-gnu/libnss_files.so.2"),
+            Path("/usr/lib/x86_64-linux-gnu/libnss_files.so.2"),
+        ):
+            if nss_cand.is_file():
+                ldd_paths.add(nss_cand)
+                break
         for lib_p in sorted(ldd_paths):
             real_lib = lib_p.resolve()
             # Map /lib/... or /usr/lib/... -> stage/lib/..., /lib64/... -> stage/lib64/...

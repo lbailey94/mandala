@@ -43,6 +43,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -69,6 +70,7 @@
 #define OP_PING              0x07
 #define OP_SEED_RNG          0x08
 #define OP_EGRESS_PROXY_ON   0x09
+#define OP_SET_TIME          0x0a
 
 #define RESP_OK              0x80
 #define RESP_EXEC            0x81
@@ -196,6 +198,24 @@ static int do_seed_rng(const uint8_t *seed, size_t len) {
     for (size_t i = 0; i < sizeof(pool); i++) vp[i] = 0;
     close(fd);
     return rc == 0 ? 0 : -1;
+}
+
+/* Sync guest CLOCK_REALTIME to host UTC after snapshot restore so TLS X.509
+ * notBefore/notAfter validation never runs against a stale snapshot clock. */
+static int do_set_time(const uint8_t *buf, size_t len) {
+    if (!buf || len != 12) return -1;
+    uint64_t sec = 0;
+    for (int i = 0; i < 8; i++) {
+        sec = (sec << 8) | (uint64_t)buf[i];
+    }
+    uint32_t nsec_be = 0;
+    memcpy(&nsec_be, buf + 8, 4);
+    uint32_t nsec = ntohl(nsec_be);
+    if (nsec >= 1000000000U) return -1;
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)nsec;
+    return clock_settime(CLOCK_REALTIME, &ts) == 0 ? 0 : -1;
 }
 
 static int ensure_loopback_up(void) {
@@ -411,6 +431,10 @@ static int run_exec_raw(
         setenv("PYTHONNOUSERSITE", "1", 1);
         setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
         setenv("GIT_TERMINAL_PROMPT", "0", 1);
+        setenv("GIT_EXEC_PATH", "/usr/lib/git-core", 1);
+        setenv("SSL_CERT_FILE", "/usr/share/ca-certificates/ca-certificates.crt", 1);
+        setenv("CURL_CA_BUNDLE", "/usr/share/ca-certificates/ca-certificates.crt", 1);
+        setenv("GIT_SSL_CAINFO", "/usr/share/ca-certificates/ca-certificates.crt", 1);
         setenv("LC_ALL", "C", 1);
         if (g_proxy_tcp_port > 0) {
             char proxy_url[64];
@@ -853,6 +877,9 @@ static void handle_vsock_client(int cfd) {
             send_rc = send_vsock_frame(cfd, RESP_OK, ver, (uint32_t)(sizeof(ver) - 1));
         } else if (op == OP_SEED_RNG) {
             int ok = (payload != NULL) ? do_seed_rng(payload, len) : -1;
+            send_rc = send_vsock_frame(cfd, ok == 0 ? RESP_OK : RESP_ERR, NULL, 0);
+        } else if (op == OP_SET_TIME) {
+            int ok = (payload != NULL) ? do_set_time(payload, len) : -1;
             send_rc = send_vsock_frame(cfd, ok == 0 ? RESP_OK : RESP_ERR, NULL, 0);
         } else if (op == OP_EGRESS_PROXY_ON) {
             uint16_t tport = MANDALA_EGRESS_HTTP_PORT;
