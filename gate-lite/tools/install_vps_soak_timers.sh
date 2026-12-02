@@ -8,6 +8,8 @@ STATE_DIR="${MANDALA_VPS_STATE_DIR:-$HOME/.local/state/mandala}"
 CHECKPOINT="$STATE_DIR/vps_soak_72h.json"
 RECEIPTS_DIR="$STATE_DIR/vps_soak_receipts"
 BILLING_MIRROR="$STATE_DIR/vps_billing_mirror.json"
+BILLING_SUMMARY="$STATE_DIR/vps_billing_summary.json"
+BILLING_HISTORY="$STATE_DIR/vps_billing_mirror_history.jsonl"
 INTERVAL="10min"
 BILLING_INTERVAL="15min"
 ITERATIONS="10"
@@ -60,7 +62,7 @@ Environment=PYTHONPATH=$REPO
 Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 Nice=10
 TimeoutStartSec=120
-ExecStart="$PYTHON" -m gate_lite.ctl billing --receipts-dir "$RECEIPTS_DIR" --require-rust --allow-empty --summary-only --out-json "$BILLING_MIRROR"
+ExecStart="$PYTHON" "$REPO/tools/vps_billing_mirror.py" --receipts-dir "$RECEIPTS_DIR" --require-rust --allow-empty --out-json "$BILLING_MIRROR" --summary-out-json "$BILLING_SUMMARY" --history-jsonl "$BILLING_HISTORY"
 EOF
 
 cat >"$UNIT_DIR/mandala-billing-mirror.timer" <<EOF

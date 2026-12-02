@@ -99,12 +99,28 @@ def _save_atomic(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def _merge_nested_totals(acc: dict, delta: dict) -> dict:
+    out: dict[str, dict[str, int]] = {}
+    for k, ccys in (acc or {}).items():
+        if isinstance(ccys, dict):
+            out[str(k)] = {str(c): int(v) for c, v in ccys.items()}
+    for k, ccys in (delta or {}).items():
+        if not isinstance(ccys, dict):
+            continue
+        bucket = out.setdefault(str(k), {})
+        for c, v in ccys.items():
+            bucket[str(c)] = int(bucket.get(str(c), 0)) + int(v)
+    return out
+
+
 def _load_or_init_ckpt(path: Path, *, max_hours: float) -> dict:
     now = round(time.time(), 2)
     if path.is_file():
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(d, dict) and d.get("schema") == "mandala.soak_gatelite_vps_rolling.v1":
+                d.setdefault("tenant_totals", {})
+                d.setdefault("rail_totals", {})
                 return d
         except (OSError, ValueError):
             pass
@@ -122,6 +138,8 @@ def _load_or_init_ckpt(path: Path, *, max_hours: float) -> dict:
         "total_failed_cycles": 0,
         "total_dual_verified_bundles": 0,
         "total_usd_minor": 0,
+        "tenant_totals": {},
+        "rail_totals": {},
         "all_zero_host_drift": True,
         "all_billing_reconciled": True,
         "recent_ticks": [],
@@ -369,6 +387,14 @@ def main(argv: list[str] | None = None) -> int:
         ckpt["total_failed_cycles"] += int(rep["failed_cycles"])
         ckpt["total_dual_verified_bundles"] += int(rep["m9_billing"]["dual_verified_count"])
         ckpt["total_usd_minor"] += int(rep["m9_billing"]["reconstructed_grand_totals"].get("USD", 0))
+        ckpt["tenant_totals"] = _merge_nested_totals(
+            ckpt.get("tenant_totals") or {},
+            rep["m9_billing"].get("tenant_totals") or {},
+        )
+        ckpt["rail_totals"] = _merge_nested_totals(
+            ckpt.get("rail_totals") or {},
+            rep["m9_billing"].get("rail_totals") or {},
+        )
         if not rep["host_drift"]["zero_host_drift"]:
             ckpt["all_zero_host_drift"] = False
         if not rep["m9_billing"]["reconciled"]:
@@ -380,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
             "cycles": rep["completed_cycles"],
             "p50_ms": rep["latency_ms"]["p50"],
             "zero_host_drift": rep["host_drift"]["zero_host_drift"],
+            "tenant_totals": rep["m9_billing"].get("tenant_totals") or {},
             "statement_sha256": rep["m9_billing"]["statement_sha256"],
         })
         ckpt["recent_ticks"] = ticks[-50:]

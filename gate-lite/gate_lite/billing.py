@@ -9,11 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 from .dual_verify import discover_rust_verifier, verify_bundle_dual
 
 BILLING_SCHEMA = "mandala.billing_statement.v1"
+BILLING_SUMMARY_SCHEMA = "mandala.billing_summary.v1"
 
 
 def _canonical_sha256(obj: Any) -> str:
@@ -210,3 +212,52 @@ def reconstruct_billing_from_bundles(
     }
     statement_core["statement_sha256"] = _canonical_sha256(statement_core)
     return statement_core
+
+
+def summarize_billing_statement(
+    statement: dict[str, Any],
+    *,
+    mirrored_at: str | None = None,
+) -> dict[str, Any]:
+    """Produce a compact per-tenant/per-rail mirror summary without bulky line_items."""
+    ts = mirrored_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tenant_bundle_counts: dict[str, int] = defaultdict(int)
+    tenant_rail_totals: dict[str, dict[str, dict[str, int]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(int))
+    )
+    for item in statement.get("line_items") or []:
+        if not isinstance(item, dict):
+            continue
+        tenant_id = str(item.get("tenant_id") or "unknown")
+        tenant_bundle_counts[tenant_id] += 1
+        for st in item.get("settlements") or []:
+            if not isinstance(st, dict):
+                continue
+            rail = str(st.get("rail") or "unknown")
+            ccy = str(st.get("currency") or "USD")
+            minor = int(st.get("minor") or 0)
+            tenant_rail_totals[tenant_id][rail][ccy] += minor
+
+    return {
+        "schema": BILLING_SUMMARY_SCHEMA,
+        "mirrored_at": ts,
+        "verified": bool(statement.get("verified", False)),
+        "bundle_count": int(statement.get("bundle_count", 0)),
+        "dual_verified_count": int(statement.get("dual_verified_count", 0)),
+        "total_executions": int(statement.get("total_executions", 0)),
+        "total_settlements": int(statement.get("total_settlements", 0)),
+        "grand_totals": dict(statement.get("grand_totals") or {}),
+        "rail_totals": {
+            k: dict(v) for k, v in (statement.get("rail_totals") or {}).items()
+        },
+        "tenant_totals": {
+            k: dict(v) for k, v in (statement.get("tenant_totals") or {}).items()
+        },
+        "tenant_bundle_counts": dict(sorted(tenant_bundle_counts.items())),
+        "tenant_rail_totals": {
+            t: {r: dict(sorted(ccys.items())) for r, ccys in sorted(rails.items())}
+            for t, rails in sorted(tenant_rail_totals.items())
+        },
+        "statement_sha256": statement.get("statement_sha256"),
+        "errors": list(statement.get("errors") or []),
+    }

@@ -261,6 +261,20 @@ def main(argv=None) -> int:
     bl.add_argument("--summary-only", action="store_true", help="omit line_items from stdout (still written to --out-json)")
     bl.add_argument("--out-json", default=None, help="atomically write full mandala.billing_statement.v1 JSON to path")
 
+    ss = sub.add_parser(
+        "soak-status",
+        help="Aggregate local M10 and/or VPS 72h soak checkpoints and M9 billing mirrors",
+    )
+    ss.add_argument("--local-checkpoint", default=None, help="override local M10 soak checkpoint JSON path")
+    ss.add_argument("--no-local", action="store_true", help="skip reading local M10 soak checkpoint")
+    ss.add_argument("--local-billing-json", default=None, help="optional local M9 billing statement JSON path")
+    ss.add_argument("--vps-ssh", default=None, help="SSH host alias to read remote VPS soak state (read-only)")
+    ss.add_argument("--vps-state-dir", default=None, help="override remote VPS state dir (default $HOME/.local/state/mandala)")
+    ss.add_argument("--vps-checkpoint", default=None, help="local override file for VPS soak checkpoint JSON")
+    ss.add_argument("--vps-billing-json", default=None, help="local override file for VPS billing mirror JSON")
+    ss.add_argument("--ssh-timeout", type=int, default=8, help="SSH ConnectTimeout in seconds (default 8)")
+    ss.add_argument("--markdown", action="store_true", help="emit compact GFM table instead of JSON")
+
     sc = sub.add_parser("sangha-compile", help="Compile Sangha claims into VFS mounts & Landlock --ro/--rw flags")
     sc.add_argument("--agent", required=True)
     sc.add_argument("--rw", action="append", default=[])
@@ -451,6 +465,25 @@ def main(argv=None) -> int:
             display.pop("line_items", None)
         print(json.dumps(display, indent=2))
         return 0 if stmt["verified"] else 1
+
+    if args.cmd == "soak-status":
+        from gate_lite.soak_status import collect_soak_status, format_soak_status_markdown  # noqa: PLC0415
+
+        report = collect_soak_status(
+            local_checkpoint=args.local_checkpoint,
+            include_local=not args.no_local,
+            local_billing_json=args.local_billing_json,
+            vps_ssh=args.vps_ssh,
+            vps_state_dir=args.vps_state_dir,
+            vps_checkpoint=args.vps_checkpoint,
+            vps_billing_json=args.vps_billing_json,
+            ssh_timeout=args.ssh_timeout,
+        )
+        if args.markdown:
+            print(format_soak_status_markdown(report))
+        else:
+            print(json.dumps(report, indent=2))
+        return 0 if report["healthy"] else 1
 
     if args.cmd == "sangha-compile":
         claims = json.loads(Path(args.claims_json).read_text(encoding="utf-8")) if args.claims_json else []

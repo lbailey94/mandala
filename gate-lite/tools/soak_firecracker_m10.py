@@ -350,12 +350,28 @@ def run_soak(
     }
 
 
+def _merge_nested_totals(acc: dict, delta: dict) -> dict:
+    out: dict[str, dict[str, int]] = {}
+    for k, ccys in (acc or {}).items():
+        if isinstance(ccys, dict):
+            out[str(k)] = {str(c): int(v) for c, v in ccys.items()}
+    for k, ccys in (delta or {}).items():
+        if not isinstance(ccys, dict):
+            continue
+        bucket = out.setdefault(str(k), {})
+        for c, v in ccys.items():
+            bucket[str(c)] = int(bucket.get(str(c), 0)) + int(v)
+    return out
+
+
 def _load_or_init_checkpoint(path: Path, *, max_hours: float) -> dict:
     now = round(time.time(), 2)
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("schema") == "mandala.soak_m10_rolling.v1":
+                data.setdefault("tenant_totals", {})
+                data.setdefault("rail_totals", {})
                 return data
         except (OSError, ValueError):
             pass
@@ -371,6 +387,8 @@ def _load_or_init_checkpoint(path: Path, *, max_hours: float) -> dict:
         "total_failed_cycles": 0,
         "total_dual_verified_bundles": 0,
         "total_usd_minor": 0,
+        "tenant_totals": {},
+        "rail_totals": {},
         "all_zero_host_drift": True,
         "all_billing_reconciled": True,
         "recent_ticks": [],
@@ -411,6 +429,14 @@ def _record_checkpoint_tick(
         )
         ckpt["total_usd_minor"] = int(ckpt.get("total_usd_minor", 0)) + int(
             (m9.get("reconstructed_grand_totals") or {}).get("USD", 0)
+        )
+        ckpt["tenant_totals"] = _merge_nested_totals(
+            ckpt.get("tenant_totals") or {},
+            m9.get("tenant_totals") or {},
+        )
+        ckpt["rail_totals"] = _merge_nested_totals(
+            ckpt.get("rail_totals") or {},
+            m9.get("rail_totals") or {},
         )
         hd = executed_rep.get("host_drift") or {}
         if not hd.get("zero_host_drift", False):
@@ -529,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
             "failed_cycles": rep["failed_cycles"],
             "p50_ms": rep["latency_ms"]["p50"],
             "zero_host_drift": rep["host_drift"]["zero_host_drift"],
+            "tenant_totals": rep["m9_billing"].get("tenant_totals") or {},
             "statement_sha256": rep["m9_billing"]["statement_sha256"],
         }
         ckpt_summary = _record_checkpoint_tick(
