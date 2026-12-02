@@ -40,6 +40,7 @@ CHUNK_RAW_BYTES = 1024  # 2048 hex chars + prefix < 4096B Linux N_TTY ICANON lim
 
 MANDALA_VSOCK_PORT = 5252
 MANDALA_VSOCK_EGRESS_PORT = 5253
+MANDALA_EGRESS_HTTP_PORT = 8080
 OP_EXEC = 0x01
 OP_WS_MOUNT_RO = 0x02
 OP_WS_MOUNT_RW = 0x03
@@ -47,6 +48,8 @@ OP_WS_UMOUNT = 0x04
 OP_WS_PUT = 0x05
 OP_WS_SYNC = 0x06
 OP_PING = 0x07
+OP_SEED_RNG = 0x08
+OP_EGRESS_PROXY_ON = 0x09
 
 RESP_OK = 0x80
 RESP_EXEC = 0x81
@@ -559,9 +562,22 @@ def exec_in_snapshot(
                 raise RuntimeError(f"vsock requested but {vsock_uds} was not created by snapshot")
 
             t_exec = time.perf_counter()
+            egress_bridge_active = bool(egress_proxy is not None and egress_allow)
             if vsock_conn is not None:
                 vsock_conn.settimeout(timeout_s)
                 try:
+                    # X-Synthesis #066: inject 64B fresh host CSPRNG entropy before guest workload
+                    _vsock_send_frame(vsock_conn, OP_SEED_RNG, os.urandom(64))
+                    _vsock_expect_ok(vsock_conn, "SEED_RNG")
+
+                    if egress_bridge_active:
+                        _vsock_send_frame(
+                            vsock_conn,
+                            OP_EGRESS_PROXY_ON,
+                            struct.pack("!HI", MANDALA_EGRESS_HTTP_PORT, int(egress_port)),
+                        )
+                        _vsock_expect_ok(vsock_conn, "EGRESS_PROXY_ON")
+
                     if use_virtio_blk:
                         _vsock_send_frame(vsock_conn, OP_WS_MOUNT_RW if rw else OP_WS_MOUNT_RO)
                         _vsock_expect_ok(vsock_conn, "WS_MOUNT")
@@ -592,6 +608,17 @@ def exec_in_snapshot(
                 assert proc.stdin is not None and proc.stdout is not None
                 reader = _TimedLineReader(proc.stdout)
                 deadline = time.perf_counter() + timeout_s
+                proc.stdin.write(f"MANDALA_SEED_RNG {os.urandom(64).hex()}\n".encode("ascii"))
+                proc.stdin.flush()
+                _read_ws_ack(reader, deadline)
+
+                if egress_bridge_active:
+                    proc.stdin.write(
+                        f"MANDALA_EGRESS_PROXY_ON {MANDALA_EGRESS_HTTP_PORT} {int(egress_port)}\n".encode("ascii")
+                    )
+                    proc.stdin.flush()
+                    _read_ws_ack(reader, deadline)
+
                 if use_virtio_blk:
                     proc.stdin.write(b"MANDALA_WS_MOUNT_RW\n" if rw else b"MANDALA_WS_MOUNT_RO\n")
                     proc.stdin.flush()
@@ -647,6 +674,10 @@ def exec_in_snapshot(
                             "virtio-blk"
                             if use_virtio_blk
                             else (used_control if ws_files else "none")
+                        ),
+                        "rng_reseeded": True,
+                        "egress_http_proxy": (
+                            f"http://127.0.0.1:{MANDALA_EGRESS_HTTP_PORT}" if egress_bridge_active else None
                         ),
                         "load_ms": round(load_ms, 2),
                         "exec_ms": round(exec_ms, 2),

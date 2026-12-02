@@ -11,8 +11,10 @@
  *          0x05 WS_PUT       req=[u16be rel_len][rel][data]    resp=0x80 OK | 0xFF ERR
  *          0x06 WS_SYNC      req=empty                         resp=0x82* [u16be rel_len][rel][data] + 0x83 DONE
  *          0x07 PING         req=empty                         resp=0x80 "VSOCK_V1"
+ *          0x08 SEED_RNG     req=16..256B host CSPRNG entropy  resp=0x80 OK | 0xFF ERR (RNDADDENTROPY + RNDRESEEDCRNG)
+ *          0x09 EGRESS_PROXY req=empty | [u16be tcp][u32be vs] resp=0x80 OK | 0xFF ERR (127.0.0.1:8080 -> AF_VSOCK:5253)
  *   B) Console ttyS0 automatic fallback (echo disabled, zero shell interpolation, <2.4 KiB frames under N_TTY 4096B):
- *      - MANDALA_WS_MOUNT_{RO,RW} / MANDALA_WS_UMOUNT / MANDALA_WS_BEGIN / CHUNK / END / SYNC / MANDALA_EXEC
+ *      - MANDALA_WS_MOUNT_{RO,RW} / MANDALA_WS_UMOUNT / MANDALA_WS_BEGIN / CHUNK / END / SYNC / MANDALA_SEED_RNG / MANDALA_EGRESS_PROXY_ON / MANDALA_EXEC
  *
  * Boot mounts:
  *   - /dev (devtmpfs), /proc (proc), /sys (sysfs), /tmp (tmpfs 64m), /workspace (tmpfs 64m)
@@ -25,12 +27,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/random.h>
 #include <linux/vm_sockets.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -39,17 +46,19 @@
 #include <termios.h>
 #include <unistd.h>
 
-#define MAX_LINE             65536
-#define MAX_ARGS             256
-#define MAX_OUT_SERIAL       (1024 * 1024)
-#define MAX_OUT_VSOCK        (4 * 1024 * 1024)
-#define MAX_WS_BYTES_SERIAL  (2 * 1024 * 1024)
-#define MAX_WS_BYTES_VSOCK   (8 * 1024 * 1024)
-#define MAX_WS_FILES_SERIAL  128
-#define MAX_WS_FILES_VSOCK   1024
-#define MAX_FRAME_IN         (8 * 1024 * 1024 + 1024)
-#define WS_ROOT              "/workspace"
-#define MANDALA_VSOCK_PORT   5252
+#define MAX_LINE                  65536
+#define MAX_ARGS                  256
+#define MAX_OUT_SERIAL            (1024 * 1024)
+#define MAX_OUT_VSOCK             (4 * 1024 * 1024)
+#define MAX_WS_BYTES_SERIAL       (2 * 1024 * 1024)
+#define MAX_WS_BYTES_VSOCK        (8 * 1024 * 1024)
+#define MAX_WS_FILES_SERIAL       128
+#define MAX_WS_FILES_VSOCK        1024
+#define MAX_FRAME_IN              (8 * 1024 * 1024 + 1024)
+#define WS_ROOT                   "/workspace"
+#define MANDALA_VSOCK_PORT        5252
+#define MANDALA_EGRESS_VSOCK_PORT 5253
+#define MANDALA_EGRESS_HTTP_PORT  8080
 
 #define OP_EXEC              0x01
 #define OP_WS_MOUNT_RO       0x02
@@ -58,6 +67,8 @@
 #define OP_WS_PUT            0x05
 #define OP_WS_SYNC           0x06
 #define OP_PING              0x07
+#define OP_SEED_RNG          0x08
+#define OP_EGRESS_PROXY_ON   0x09
 
 #define RESP_OK              0x80
 #define RESP_EXEC            0x81
@@ -67,6 +78,8 @@
 
 static int g_ws_fd = -1;
 static size_t g_ws_in_bytes = 0;
+static pid_t g_proxy_pid = -1;
+static uint16_t g_proxy_tcp_port = 0;
 
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -153,6 +166,202 @@ static int do_ws_umount(void) {
     return 0;
 }
 
+static int write_all(int fd, const void *buf, size_t len);
+
+/* X-Synthesis #066: Inject fresh host CSPRNG entropy and force immediate Linux CRNG
+ * key rotation after snapshot restore so concurrent clones never share /dev/urandom
+ * or getrandom(2) state. */
+static int do_seed_rng(const uint8_t *seed, size_t len) {
+    if (!seed || len < 16 || len > 256) return -1;
+    int fd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct {
+        int entropy_count;
+        int buf_size;
+        uint32_t buf[64];
+    } pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.entropy_count = (int)(len * 8);
+    pool.buf_size = (int)len;
+    memcpy(pool.buf, seed, len);
+    int rc = ioctl(fd, RNDADDENTROPY, &pool);
+    if (rc == 0) {
+#ifdef RNDRESEEDCRNG
+        if (ioctl(fd, RNDRESEEDCRNG, NULL) != 0 && errno != ENOTTY && errno != EINVAL) {
+            rc = -1;
+        }
+#endif
+    }
+    volatile uint8_t *vp = (volatile uint8_t *)&pool;
+    for (size_t i = 0; i < sizeof(pool); i++) vp[i] = 0;
+    close(fd);
+    return rc == 0 ? 0 : -1;
+}
+
+static int ensure_loopback_up(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "lo");
+    struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+    sin->sin_family = AF_INET;
+    sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (ioctl(fd, SIOCSIFADDR, &ifr) != 0 && errno != EEXIST) {
+        close(fd);
+        return -1;
+    }
+
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "lo");
+    sin = (struct sockaddr_in *)&ifr.ifr_netmask;
+    sin->sin_family = AF_INET;
+    sin->sin_addr.s_addr = htonl(0xFF000000U);
+    (void)ioctl(fd, SIOCSIFNETMASK, &ifr);
+
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "lo");
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) != 0) {
+        close(fd);
+        return -1;
+    }
+    ifr.ifr_flags |= (IFF_UP | IFF_RUNNING);
+    if (ioctl(fd, SIOCSIFFLAGS, &ifr) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+static void relay_tcp_vsock(int tcp_fd, uint32_t vsock_port) {
+    int vfd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (vfd < 0) {
+        close(tcp_fd);
+        return;
+    }
+    struct sockaddr_vm vaddr;
+    memset(&vaddr, 0, sizeof(vaddr));
+    vaddr.svm_family = AF_VSOCK;
+    vaddr.svm_cid = VMADDR_CID_HOST;
+    vaddr.svm_port = vsock_port;
+    if (connect(vfd, (struct sockaddr *)&vaddr, sizeof(vaddr)) != 0) {
+        close(vfd);
+        close(tcp_fd);
+        return;
+    }
+
+    int tcp_eof = 0, vsock_eof = 0;
+    uint8_t buf[16384];
+    while (!tcp_eof || !vsock_eof) {
+        struct pollfd pfds[2];
+        pfds[0].fd = tcp_eof ? -1 : tcp_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = vsock_eof ? -1 : vfd;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        int prc = poll(pfds, 2, 60000);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (prc == 0) break;
+
+        if (!tcp_eof && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(tcp_fd, buf, sizeof(buf));
+            if (r > 0) {
+                if (write_all(vfd, buf, (size_t)r) != 0) break;
+            } else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
+                tcp_eof = 1;
+                (void)shutdown(vfd, SHUT_WR);
+            }
+        }
+        if (!vsock_eof && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t r = read(vfd, buf, sizeof(buf));
+            if (r > 0) {
+                if (write_all(tcp_fd, buf, (size_t)r) != 0) break;
+            } else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
+                vsock_eof = 1;
+                (void)shutdown(tcp_fd, SHUT_WR);
+            }
+        }
+    }
+    close(vfd);
+    close(tcp_fd);
+}
+
+static void stop_egress_proxy(void) {
+    if (g_proxy_pid > 0) {
+        (void)kill(g_proxy_pid, SIGKILL);
+        while (waitpid(g_proxy_pid, NULL, 0) < 0 && errno == EINTR) {}
+        g_proxy_pid = -1;
+    }
+    g_proxy_tcp_port = 0;
+}
+
+static int start_egress_proxy(uint16_t tcp_port, uint32_t vsock_port) {
+    if (tcp_port == 0) tcp_port = MANDALA_EGRESS_HTTP_PORT;
+    if (vsock_port == 0) vsock_port = MANDALA_EGRESS_VSOCK_PORT;
+    stop_egress_proxy();
+    if (ensure_loopback_up() != 0) return -1;
+
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (lfd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(tcp_port);
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 32) != 0) {
+        close(lfd);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(lfd);
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_IGN);
+        signal(SIGCHLD, SIG_IGN);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        for (;;) {
+            int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            pid_t rpid = fork();
+            if (rpid == 0) {
+                close(lfd);
+                relay_tcp_vsock(cfd, vsock_port);
+                _exit(0);
+            }
+            close(cfd);
+        }
+        close(lfd);
+        _exit(0);
+    }
+
+    close(lfd);
+    g_proxy_pid = pid;
+    g_proxy_tcp_port = tcp_port;
+    return 0;
+}
+
 static int run_exec_raw(
     uint8_t *raw,
     size_t n,
@@ -203,6 +412,16 @@ static int run_exec_raw(
         setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
         setenv("GIT_TERMINAL_PROMPT", "0", 1);
         setenv("LC_ALL", "C", 1);
+        if (g_proxy_tcp_port > 0) {
+            char proxy_url[64];
+            snprintf(proxy_url, sizeof(proxy_url), "http://127.0.0.1:%u", (unsigned)g_proxy_tcp_port);
+            setenv("HTTP_PROXY", proxy_url, 1);
+            setenv("HTTPS_PROXY", proxy_url, 1);
+            setenv("http_proxy", proxy_url, 1);
+            setenv("https_proxy", proxy_url, 1);
+            unsetenv("NO_PROXY");
+            unsetenv("no_proxy");
+        }
         execvp(argv[0], argv);
         _exit(errno == ENOENT ? 127 : 126);
     }
@@ -408,6 +627,21 @@ static void handle_serial_line(const char *line) {
         handle_ws_end_serial();
     } else if (strncmp(line, "MANDALA_WS_SYNC", 15) == 0) {
         handle_ws_sync_serial();
+    } else if (strncmp(line, "MANDALA_SEED_RNG ", 17) == 0) {
+        uint8_t seed[256];
+        ssize_t sn = hex_decode(line + 17, seed, sizeof(seed));
+        int ok = (sn > 0) ? do_seed_rng(seed, (size_t)sn) : -1;
+        volatile uint8_t *vp = (volatile uint8_t *)seed;
+        for (size_t i = 0; i < sizeof(seed); i++) vp[i] = 0;
+        fputs(ok == 0 ? "MANDALA_WS_OK\n" : "MANDALA_WS_ERR\n", stdout);
+        fflush(stdout);
+    } else if (strncmp(line, "MANDALA_EGRESS_PROXY_ON", 23) == 0) {
+        unsigned tport = MANDALA_EGRESS_HTTP_PORT;
+        unsigned vport = MANDALA_EGRESS_VSOCK_PORT;
+        (void)sscanf(line + 23, "%u %u", &tport, &vport);
+        int ok = (tport <= 65535 && vport > 0) ? start_egress_proxy((uint16_t)tport, (uint32_t)vport) : -1;
+        fputs(ok == 0 ? "MANDALA_WS_OK\n" : "MANDALA_WS_ERR\n", stdout);
+        fflush(stdout);
     }
 }
 
@@ -617,6 +851,25 @@ static void handle_vsock_client(int cfd) {
         } else if (op == OP_PING) {
             static const char ver[] = "VSOCK_V1";
             send_rc = send_vsock_frame(cfd, RESP_OK, ver, (uint32_t)(sizeof(ver) - 1));
+        } else if (op == OP_SEED_RNG) {
+            int ok = (payload != NULL) ? do_seed_rng(payload, len) : -1;
+            send_rc = send_vsock_frame(cfd, ok == 0 ? RESP_OK : RESP_ERR, NULL, 0);
+        } else if (op == OP_EGRESS_PROXY_ON) {
+            uint16_t tport = MANDALA_EGRESS_HTTP_PORT;
+            uint32_t vport = MANDALA_EGRESS_VSOCK_PORT;
+            int valid = 1;
+            if (len == 6 && payload != NULL) {
+                uint16_t nt = 0;
+                uint32_t nv = 0;
+                memcpy(&nt, payload, 2);
+                memcpy(&nv, payload + 2, 4);
+                tport = ntohs(nt);
+                vport = ntohl(nv);
+            } else if (len != 0) {
+                valid = 0;
+            }
+            int ok = valid ? start_egress_proxy(tport, vport) : -1;
+            send_rc = send_vsock_frame(cfd, ok == 0 ? RESP_OK : RESP_ERR, NULL, 0);
         } else {
             send_rc = send_vsock_frame(cfd, RESP_ERR, NULL, 0);
         }
@@ -624,6 +877,7 @@ static void handle_vsock_client(int cfd) {
         free(payload);
         if (send_rc != 0) break;
     }
+    stop_egress_proxy();
 }
 
 static int init_vsock_listener(void) {

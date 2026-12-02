@@ -33,8 +33,8 @@ def reconstruct_billing_from_bundles(
       1. Full cryptographic receipt-chain verification (`verify_bundle_dual`).
       2. Every `settlement` with `gated_on_delivery=True` is preceded by a `delivery.attestation`
          whose `response_hash` matches the preceding `task.execution` `result_hash` (when executed).
-      3. Cumulative settled minor units per task do not exceed the `authority.grant` / `task.intent`
-         `spend_cap` and match the cap currency.
+      3. Cumulative settled minor units per task do not exceed the `session.pass.created` /
+         `authority.grant` / `task.intent` `spend_cap` and match the cap currency.
     """
     rust_bin = rust_verifier_bin if rust_verifier_bin is not None else discover_rust_verifier()
     effective_require_rust = require_rust or (rust_bin is not None)
@@ -98,6 +98,16 @@ def reconstruct_billing_from_bundles(
                     agent_did = str(actor["id"])
                 if body.get("tenant_id"):
                     tenant_id = str(body["tenant_id"])
+            elif rtype == "session.pass.created":
+                if isinstance(body.get("spend_cap"), dict):
+                    spend_cap = {
+                        "minor": int(body["spend_cap"].get("minor") or 0),
+                        "currency": str(body["spend_cap"].get("currency") or "USD"),
+                    }
+                if body.get("tenant_id"):
+                    tenant_id = str(body["tenant_id"])
+                if body.get("agent_id"):
+                    agent_did = str(body["agent_id"])
             elif rtype == "authority.grant":
                 if isinstance(body.get("spend_cap"), dict):
                     spend_cap = {

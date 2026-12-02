@@ -71,8 +71,15 @@ class TestM9BillingUnitInvariants(unittest.TestCase):
             self.assertTrue(stmt["verified"], stmt)
             self.assertEqual(stmt["grand_totals"], {"USD": 275})
             self.assertEqual(stmt["rail_totals"], {"x402": {"USD": 100}, "invoice": {"USD": 175}})
+            self.assertEqual(stmt["tenant_totals"], {"alpha": {"USD": 100}, "beta": {"USD": 175}})
             self.assertEqual(stmt["total_settlements"], 3)
             self.assertEqual(stmt["total_executions"], 2)
+            items_by_tenant = {item["tenant_id"]: item for item in stmt["line_items"]}
+            self.assertEqual(set(items_by_tenant.keys()), {"alpha", "beta"})
+            self.assertEqual(items_by_tenant["alpha"]["agent_did"], agent_a)
+            self.assertEqual(items_by_tenant["alpha"]["spend_cap"], {"minor": 100, "currency": "USD"})
+            self.assertEqual(items_by_tenant["beta"]["agent_did"], agent_b)
+            self.assertEqual(items_by_tenant["beta"]["spend_cap"], {"minor": 250, "currency": "USD"})
             for item in stmt["line_items"]:
                 self.assertTrue(item["delivery_bound"])
                 self.assertTrue(item["within_spend_cap"])
@@ -170,9 +177,12 @@ class TestLiveFirecrackerM9andM10(unittest.TestCase):
             self.assertTrue(stmt["verified"], stmt)
             self.assertEqual(stmt["grand_totals"], {"USD": 300})
             self.assertEqual(stmt["rail_totals"], {"x402": {"USD": 75}, "invoice": {"USD": 225}})
+            self.assertEqual(stmt["tenant_totals"], {"tenant-alpha": {"USD": 75}, "tenant-beta": {"USD": 225}})
             if rust_bin is not None:
                 self.assertEqual(stmt["dual_verified_count"], 2)
             for item in stmt["line_items"]:
+                self.assertIn(item["tenant_id"], {"tenant-alpha", "tenant-beta"})
+                self.assertIsNotNone(item["spend_cap"])
                 self.assertEqual(item["sandbox_class"], "microvm-fc")
                 self.assertTrue(item["toolchain_ro_sha256"])
                 self.assertTrue(item["delivery_bound"])

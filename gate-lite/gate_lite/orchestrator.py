@@ -90,7 +90,7 @@ PROFILE_ID_BWRAP_LANDLOCK = "urn:mandala:runner-profile:bwrap-landlock-v1"
 PROFILE_WRAPPER_BWRAP_LANDLOCK_SHA256 = "sha256:96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841"
 PROFILE_ID_FC = "urn:mandala:runner-profile:firecracker-snap-v1"
 PROFILE_WRAPPER_FC_SHA256 = "sha256:b1ee8dd21d23b4eb91ab4b7870912001157530c890a74c37d4577520a4f8bbb9"
-PROFILE_FC_API_EXEC_SHA256 = "sha256:8d872d42aaa6caa1b67eb11a8864ece3ae0907c4cadde7693e0503eae5b22880"
+PROFILE_FC_API_EXEC_SHA256 = "sha256:fd0abf40bd6f93e983c228ed940ba2a622962ee5161c96085fc34f2db6d9e750"
 PROFILE_VSOCK_EGRESS_PROXY_SHA256 = "sha256:64a6f5b79a09a88b0cf52f0a984fad3a950a107d82d2fc37ad776b2657233152"
 FC_REQUIRED_ARTIFACTS = ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
 GATE_CLASS = "gate-lite"
@@ -1869,6 +1869,7 @@ class Orchestrator:
 
         body = {
             "gate_id": self.gate_id,
+            "tenant_id": tenant_id,
             "mandala_class": GATE_CLASS,
             "quotas": quotas,
             "expires_at": rfc3339(expires_at),

@@ -124,12 +124,17 @@ class TestMandalaCtlBillingCLI(unittest.TestCase):
     def _make_signed_bundles(self, out_dir: Path, count: int = 2) -> None:
         with tempfile.TemporaryDirectory() as td:
             orch = Orchestrator(Path(td) / "state", gate_id="billing-cli-test", runner=StubRunner())
-            orch.add_tenant("t-alpha", ["did:key:zB1"])
+            orch.add_tenant("tenant-alpha", ["did:key:zB1"])
+            orch.add_tenant("tenant-beta", ["did:key:zB2"])
             for i in range(count):
-                p = orch.pass_("t-alpha", "did:key:zB1", spend_cap={"minor": 500, "currency": "USD"})
-                orch.exec_("t-alpha", p["slot_id"], json.dumps({"program": "/bin/echo", "args": [str(i)]}), token=p["token"])
-                orch.settle("t-alpha", p["slot_id"], "x402", f"ref-{i}", 25, "USD", gated_on_delivery=True)
-                term = orch.terminate("t-alpha", p["slot_id"])
+                tenant = "tenant-alpha" if i % 2 == 0 else "tenant-beta"
+                agent = "did:key:zB1" if tenant == "tenant-alpha" else "did:key:zB2"
+                rail = "x402" if tenant == "tenant-alpha" else "invoice"
+                minor = 25 if tenant == "tenant-alpha" else 50
+                p = orch.pass_(tenant, agent, spend_cap={"minor": 500, "currency": "USD"})
+                orch.exec_(tenant, p["slot_id"], json.dumps({"program": "/bin/echo", "args": [str(i)]}), token=p["token"])
+                orch.settle(tenant, p["slot_id"], rail, f"ref-{i}", minor, "USD", gated_on_delivery=True)
+                term = orch.terminate(tenant, p["slot_id"])
                 bundle = orch.receipt(term["task_id"])
                 (out_dir / f"b{i}.json").write_text(json.dumps(bundle), encoding="utf-8")
 
@@ -145,8 +150,9 @@ class TestMandalaCtlBillingCLI(unittest.TestCase):
             stmt = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertTrue(stmt["verified"])
             self.assertEqual(stmt["bundle_count"], 2)
-            self.assertEqual(stmt["grand_totals"], {"USD": 50})
-            self.assertEqual(stmt["rail_totals"], {"x402": {"USD": 50}})
+            self.assertEqual(stmt["grand_totals"], {"USD": 75})
+            self.assertEqual(stmt["rail_totals"], {"x402": {"USD": 25}, "invoice": {"USD": 50}})
+            self.assertEqual(stmt["tenant_totals"], {"tenant-alpha": {"USD": 25}, "tenant-beta": {"USD": 50}})
             if discover_rust_verifier() is not None:
                 self.assertEqual(stmt["dual_verified_count"], 2)
 
@@ -307,6 +313,169 @@ class TestLiveFirecrackerVsockEgress(unittest.TestCase):
             self.assertFalse(exec_rec["body"]["egress"][0]["allowed"])
             self.assertTrue(exec_rec["body"]["egress"][0]["enforced"])
             self.assertIn("without declared destinations", exec_rec["body"]["egress"][0]["denied_reason"])
+
+    def test_live_kvm_snapshot_clone_entropy_reseed_distinct_across_concurrent_clones(self):
+        """X-Synthesis #066: concurrent clones from the same mem.snap receive distinct CRNG streams."""
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        fc_api = _load_mod("_mandala_fc_api_exec_rng_test", GATE_LITE_ROOT / "runners" / "firecracker-snap-v1" / "mandala-fc-api-exec.py")
+        fc_bin = str(Path(shutil.which("firecracker") or "").resolve())
+        probe = (
+            "import json, os\n"
+            "with open('/dev/urandom', 'rb') as f:\n"
+            " u = f.read(32).hex()\n"
+            "g = os.urandom(32).hex()\n"
+            "print(json.dumps({'urandom': u, 'getrandom': g}))\n"
+        )
+
+        def _run_clone(ctrl: str = "vsock") -> tuple[int, dict, dict]:
+            stats: dict = {}
+            rc, out = fc_api.exec_in_snapshot(
+                fc_bin=fc_bin,
+                vmstate=DEFAULT_SNAP_DIR / "vmstate.snap",
+                mem_snap=DEFAULT_SNAP_DIR / "mem.snap",
+                program="/usr/bin/python3",
+                args=["-c", probe],
+                timeout_s=15.0,
+                control_transport=ctrl,
+                stats_out=stats,
+            )
+            return rc, json.loads(out.decode("utf-8").strip()), stats
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: _run_clone("vsock"), range(6)))
+
+        urandom_draws = []
+        getrandom_draws = []
+        for rc, data, stats in results:
+            self.assertEqual(rc, 0)
+            self.assertTrue(stats.get("rng_reseeded"))
+            self.assertEqual(len(data["urandom"]), 64)
+            self.assertEqual(len(data["getrandom"]), 64)
+            self.assertNotEqual(data["urandom"], "00" * 32)
+            self.assertNotEqual(data["getrandom"], "00" * 32)
+            urandom_draws.append(data["urandom"])
+            getrandom_draws.append(data["getrandom"])
+
+        self.assertEqual(len(set(urandom_draws)), 6, "concurrent clones shared /dev/urandom stream!")
+        self.assertEqual(len(set(getrandom_draws)), 6, "concurrent clones shared getrandom() stream!")
+        self.assertEqual(len(set(urandom_draws + getrandom_draws)), 12)
+
+        # Also verify ttyS0 fallback reseeds cleanly across sequential clones
+        rc1, d1, s1 = _run_clone("ttyS0")
+        rc2, d2, s2 = _run_clone("ttyS0")
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertTrue(s1.get("rng_reseeded") and s2.get("rng_reseeded"))
+        self.assertNotEqual(d1["urandom"], d2["urandom"])
+        self.assertNotEqual(d1["getrandom"], d2["getrandom"])
+
+    def test_live_kvm_http_proxy_loopback_shim_for_unmodified_tools_and_cpr(self):
+        """Zero-NIC 127.0.0.1:8080 -> AF_VSOCK:5253 shim lets unmodified urllib/wget/CONNECT use host allowlist."""
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _LocalTestHTTPHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            runner = self._build_runner()
+            allow_dest = f"127.0.0.1:{port}"
+            with tempfile.TemporaryDirectory() as td:
+                orch = Orchestrator(Path(td) / "state", gate_id="kvm-http-proxy-shim", runner=runner)
+                orch.add_tenant("tenant-proxy", ["did:key:zP1"])
+
+                # 1. Default no-egress slot: HTTP_PROXY unset and 127.0.0.1:8080 closed
+                p_no_net = orch.pass_("tenant-proxy", "did:key:zP1", policy={"mode": "default"})
+                no_net_code = (
+                    "import os, socket\n"
+                    "assert 'HTTP_PROXY' not in os.environ and 'HTTPS_PROXY' not in os.environ\n"
+                    "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                    "s.settimeout(1)\n"
+                    "try:\n"
+                    " s.connect(('127.0.0.1', 8080))\n"
+                    " raise SystemExit(99)\n"
+                    "except OSError:\n"
+                    " print('NO_PROXY_WHEN_DISABLED')\n"
+                )
+                r0 = orch.exec_(
+                    "tenant-proxy",
+                    p_no_net["slot_id"],
+                    json.dumps({"program": "/usr/bin/python3", "args": ["-c", no_net_code]}),
+                    token=p_no_net["token"],
+                )
+                self.assertEqual(r0["exit"], 0, r0)
+                orch.terminate("tenant-proxy", p_no_net["slot_id"])
+
+                # 2. Egress-granted slot: unmodified urllib, busybox wget, and HTTP CONNECT tunnel
+                p_net = orch.pass_(
+                    "tenant-proxy",
+                    "did:key:zP1",
+                    policy={"mode": "default", "egress": [allow_dest]},
+                )
+                guest_code = (
+                    "import os, socket, subprocess, urllib.error, urllib.request\n"
+                    "assert os.environ.get('HTTP_PROXY') == 'http://127.0.0.1:8080', dict(os.environ)\n"
+                    "assert os.environ.get('HTTPS_PROXY') == 'http://127.0.0.1:8080'\n"
+                    "assert [n for n in os.listdir('/sys/class/net') if n != 'lo'] == []\n"
+                    # Unmodified urllib.request allow
+                    f"body = urllib.request.urlopen('http://127.0.0.1:{port}/ok', timeout=5).read().decode()\n"
+                    "assert 'VSOCK_5253_TEST_OK' in body, body\n"
+                    # Unmodified urllib.request deny (403 from host allowlist)
+                    "try:\n"
+                    " urllib.request.urlopen('http://denied.example/x', timeout=5)\n"
+                    " raise AssertionError('expected 403')\n"
+                    "except urllib.error.HTTPError as e:\n"
+                    " assert e.code == 403, e.code\n"
+                    # Unmodified busybox wget allow + deny
+                    f"w_ok = subprocess.run(['/bin/wget', '-qO-', 'http://127.0.0.1:{port}/ok'], capture_output=True, text=True, timeout=5)\n"
+                    "assert w_ok.returncode == 0 and 'VSOCK_5253_TEST_OK' in w_ok.stdout, (w_ok.returncode, w_ok.stdout, w_ok.stderr)\n"
+                    "w_no = subprocess.run(['/bin/wget', '-qO-', 'http://denied.example/y'], capture_output=True, text=True, timeout=5)\n"
+                    "assert w_no.returncode != 0\n"
+                    # CONNECT tunnel through 127.0.0.1:8080 -> AF_VSOCK:5253 -> host allowlist
+                    "s = socket.create_connection(('127.0.0.1', 8080), timeout=5)\n"
+                    f"s.sendall(b'CONNECT 127.0.0.1:{port} HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n\\r\\n')\n"
+                    "hdr = b''\n"
+                    "while b'\\r\\n\\r\\n' not in hdr:\n"
+                    " c = s.recv(1024)\n"
+                    " if not c: break\n"
+                    " hdr += c\n"
+                    "assert b'200' in hdr, hdr\n"
+                    f"s.sendall(b'GET /ok HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nConnection: close\\r\\n\\r\\n')\n"
+                    "tun = b''\n"
+                    "while True:\n"
+                    " c = s.recv(4096)\n"
+                    " if not c: break\n"
+                    " tun += c\n"
+                    "s.close()\n"
+                    "assert b'VSOCK_5253_TEST_OK' in tun, tun\n"
+                    "print('HTTP_PROXY_LOOPBACK_SHIM_OK')\n"
+                )
+                r1 = orch.exec_(
+                    "tenant-proxy",
+                    p_net["slot_id"],
+                    json.dumps({
+                        "program": "/usr/bin/python3",
+                        "args": ["-c", guest_code],
+                        "net": True,
+                        "egress": [allow_dest],
+                    }),
+                    token=p_net["token"],
+                )
+                self.assertEqual(r1["exit"], 0, r1)
+
+                term = orch.terminate("tenant-proxy", p_net["slot_id"])
+                bundle = orch.receipt(term["task_id"])
+                dual = verify_bundle_dual(bundle, require_rust=(discover_rust_verifier() is not None))
+                self.assertTrue(dual["trusted"], dual)
+                exec_rec = [r for r in bundle["receipts"] if r["type"] == "task.execution"][0]
+                eg = {e["destination"]: e for e in exec_rec["body"]["egress"]}
+                self.assertTrue(eg[allow_dest]["allowed"])
+                self.assertEqual(eg[allow_dest]["enforcer"], "vsock-proxy-allowlist")
+                self.assertGreater(eg[allow_dest]["bytes"], 0)
+                self.assertFalse(eg["denied.example:80"]["allowed"])
+                self.assertEqual(eg["denied.example:80"]["enforcer"], "vsock-proxy-allowlist")
+                self.assertEqual(eg["denied.example:80"]["denied_reason"], "not-in-allowlist")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

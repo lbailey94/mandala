@@ -319,6 +319,7 @@ def run_vps_soak(
             "expected_usd_minor": expected_minor,
             "reconstructed_grand_totals": billing["grand_totals"],
             "rail_totals": billing["rail_totals"],
+            "tenant_totals": billing["tenant_totals"],
             "statement_sha256": billing["statement_sha256"],
         },
         "host_drift": {
