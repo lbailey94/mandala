@@ -275,6 +275,26 @@ def main(argv=None) -> int:
     ss.add_argument("--ssh-timeout", type=int, default=8, help="SSH ConnectTimeout in seconds (default 8)")
     ss.add_argument("--markdown", action="store_true", help="emit compact GFM table instead of JSON")
 
+    ke = sub.add_parser(
+        "kvm-exec",
+        help="Run a one-shot command inside zero-NIC Firecracker KVM with optional vsock:5253 allowlisted egress and dual-verified CPR 0.5.3 receipt",
+    )
+    ke_cmd = ke.add_mutually_exclusive_group(required=True)
+    ke_cmd.add_argument("--cmd", dest="shell_cmd", default=None, help="shell command executed via /bin/sh -c inside the KVM microVM")
+    ke_cmd.add_argument("--program", default=None, help="executable path inside the KVM microVM")
+    ke.add_argument("--arg", action="append", default=[], help="argument passed to --program (repeatable)")
+    ke.add_argument("--workspace", default=None, help="host directory staged into guest /workspace (excludes .git/symlinks)")
+    ke.add_argument("--egress-allow", action="append", default=[], help="allowed host:port destination(s) over vsock:5253 (repeatable or CSV)")
+    ke.add_argument("--rw", action="store_true", help="mount guest /workspace read-write")
+    ke.add_argument("--timeout-s", type=float, default=60.0, help="guest execution wall timeout in seconds (default 60)")
+    ke.add_argument("--tenant", default="sangha-army", help="tenant identifier recorded in CPR 0.5.3 receipts")
+    ke.add_argument("--agent", default="did:key:zSanghaArmy", help="agent DID recorded in CPR 0.5.3 receipts")
+    ke.add_argument("--snapshot-dir", default=None, help="override Firecracker snapshot directory")
+    ke.add_argument("--receipt-out", default=None, help="atomically write signed CPR 0.5.3 receipt bundle JSON to path")
+    ke.add_argument("--rust-verifier", default=None, help="override independent Rust continuity-receipt-verify binary")
+    ke.add_argument("--require-rust", action="store_true", help="fail closed if independent Rust verifier is unavailable or disagrees")
+    ke.add_argument("--json", dest="as_json", action="store_true", help="emit structured mandala.kvm_exec.v1 JSON on stdout")
+
     sc = sub.add_parser("sangha-compile", help="Compile Sangha claims into VFS mounts & Landlock --ro/--rw flags")
     sc.add_argument("--agent", required=True)
     sc.add_argument("--rw", action="append", default=[])
@@ -509,6 +529,44 @@ def main(argv=None) -> int:
             out["sangha_feed"] = sangha_feed
         print(json.dumps(out, indent=2))
         return 0
+
+    if args.cmd == "kvm-exec":
+        from gate_lite.kvm_exec import run_kvm_exec  # noqa: PLC0415
+
+        program = "/bin/sh" if args.shell_cmd is not None else args.program
+        prog_args = ["-c", args.shell_cmd] if args.shell_cmd is not None else list(args.arg or [])
+        try:
+            res = run_kvm_exec(
+                program=program,
+                args=prog_args,
+                workspace=Path(args.workspace).expanduser() if args.workspace else None,
+                egress_allow=args.egress_allow,
+                rw=args.rw,
+                timeout_s=args.timeout_s,
+                tenant=args.tenant,
+                agent=args.agent,
+                gate_id=args.gate_id,
+                snapshot_dir=Path(args.snapshot_dir).expanduser() if args.snapshot_dir else None,
+                receipt_out=Path(args.receipt_out).expanduser() if args.receipt_out else None,
+                require_rust=args.require_rust,
+                rust_verifier_bin=args.rust_verifier,
+            )
+        except (OSError, ValueError) as exc:
+            err_payload = {"schema": "mandala.kvm_exec.v1", "ok": False, "exit_code": 2, "error": str(exc)}
+            print(json.dumps(err_payload, indent=2), file=sys.stderr)
+            return 2
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            if res.get("stdout"):
+                sys.stdout.write(res["stdout"])
+                sys.stdout.flush()
+            if res.get("stderr"):
+                sys.stderr.write(res["stderr"])
+                sys.stderr.flush()
+            if res.get("error"):
+                print(f"[kvm-exec] {res['error']}: {res.get('detail', '')}", file=sys.stderr)
+        return int(res.get("exit_code", 1))
 
     if args.cmd == "preflight":
         hs = evaluate_homeostat(args.lakshmi_dir)
