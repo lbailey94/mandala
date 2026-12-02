@@ -327,13 +327,22 @@ def _emit_ganying_verify_best_effort(result: dict[str, Any]) -> None:
         or "unittest" in _sys.modules
     ):
         return
-    gy_bin = shutil.which("wm-ganying")
-    if not gy_bin:
-        cand = Path.home() / ".local" / "bin" / "wm-ganying"
-        if cand.is_file() and os.access(cand, os.X_OK):
-            gy_bin = str(cand)
-    if not gy_bin:
-        return
+    fast_bin = shutil.which("wm-ganying-emit")
+    if not fast_bin:
+        cand_fast = Path.home() / ".local" / "bin" / "wm-ganying-emit"
+        if cand_fast.is_file() and os.access(cand_fast, os.X_OK):
+            fast_bin = str(cand_fast)
+    if fast_bin:
+        cmd_prefix = [fast_bin]
+    else:
+        gy_bin = shutil.which("wm-ganying")
+        if not gy_bin:
+            cand = Path.home() / ".local" / "bin" / "wm-ganying"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                gy_bin = str(cand)
+        if not gy_bin:
+            return
+        cmd_prefix = [gy_bin, "emit"]
     sha16 = str(result.get("cpr_bundle_sha256") or "").replace("sha256:", "")[:16]
     verdict = "pass" if (result.get("ok") and result.get("cpr_dual_verified")) else "fail"
     cpr_ref = f"{sha16}:{verdict}" if len(sha16) == 16 else ""
@@ -343,8 +352,7 @@ def _emit_ganying_verify_best_effort(result: dict[str, Any]) -> None:
         f"egress={len(result.get('egress') or [])}"
     )
     cmd = [
-        gy_bin,
-        "emit",
+        *cmd_prefix,
         "--topic",
         "verify",
         "--src",
