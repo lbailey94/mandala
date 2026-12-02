@@ -24,6 +24,9 @@ def discover_rust_verifier(explicit_path: str | Path | None = None) -> Path | No
     env_bin = (os.environ.get("MANDALA_CR_RUST_VERIFIER") or "").strip()
     if env_bin:
         candidates.append(Path(env_bin).expanduser())
+    # Durable user-installed native ELF paths (immune to cargo clean / disk hygiene)
+    candidates.append(Path.home() / ".local" / "share" / "mandala" / "bin" / "continuity-receipt-verify")
+    candidates.append(Path.home() / ".local" / "bin" / "continuity-receipt-verify-rs")
     # Sibling repo checkout (e.g., repos/continuity-receipt/rust/target/release/continuity-receipt-verify)
     repo_root = Path(__file__).resolve().parents[3]
     candidates.append(

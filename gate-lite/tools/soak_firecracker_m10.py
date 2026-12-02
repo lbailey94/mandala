@@ -569,6 +569,31 @@ def main(argv: list[str] | None = None) -> int:
             "total_failed_cycles": ckpt_summary["total_failed_cycles"],
             "elapsed_hours": ckpt_summary["elapsed_hours"],
         }
+        # Best-effort Gan Ying v2 soak.heartbeat emit (0ms overhead, CI-safe)
+        if os.environ.get("WM_GANYING_DISABLE") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+            gy_bin = Path.home() / ".local" / "bin" / "wm-ganying"
+            if gy_bin.is_file():
+                try:
+                    stmt_sha = str(rep["m9_billing"].get("statement_sha256") or "").replace("sha256:", "")[:16]
+                    cpr_ref = f"{stmt_sha}:{'pass' if rep['ok'] else 'fail'}" if len(stmt_sha) == 16 else ""
+                    gcmd = [
+                        str(gy_bin), "emit",
+                        "--topic", "soak.heartbeat",
+                        "--src", "mandala-soak",
+                        "--sutra", "證",
+                        "--prov", "computed",
+                        "--truncate",
+                        "--msg", (
+                            f"cycles={ckpt_summary['total_completed_cycles']}/{ckpt_summary['total_failed_cycles']} "
+                            f"p50={rep['latency_ms']['p50']}ms drift={not rep['host_drift']['zero_host_drift']} "
+                            f"hrs={ckpt_summary['elapsed_hours']}"
+                        ),
+                    ]
+                    if cpr_ref:
+                        gcmd.extend(["--cpr", cpr_ref])
+                    subprocess.Popen(gcmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
     txt = json.dumps(rep, indent=2)
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
