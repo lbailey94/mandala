@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -288,7 +289,7 @@ def run_kvm_exec(
         trusted = bool(dual.get("trusted"))
         final_rc = guest_rc if trusted else 125
 
-        return {
+        result = {
             "schema": KVM_EXEC_SCHEMA,
             "ok": guest_rc == 0 and trusted,
             "exit_code": final_rc,
@@ -312,3 +313,58 @@ def run_kvm_exec(
             "cpr_receipt_path": saved_path,
             "dual_verify": dual,
         }
+        _emit_ganying_verify_best_effort(result)
+        return result
+
+
+def _emit_ganying_verify_best_effort(result: dict[str, Any]) -> None:
+    """Fire-and-forget Gan Ying v2 `verify` resonance frame (0ms overhead, CI-safe)."""
+    import sys as _sys
+
+    if (
+        os.environ.get("WM_GANYING_DISABLE") == "1"
+        or os.environ.get("PYTEST_CURRENT_TEST")
+        or "unittest" in _sys.modules
+    ):
+        return
+    gy_bin = shutil.which("wm-ganying")
+    if not gy_bin:
+        cand = Path.home() / ".local" / "bin" / "wm-ganying"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            gy_bin = str(cand)
+    if not gy_bin:
+        return
+    sha16 = str(result.get("cpr_bundle_sha256") or "").replace("sha256:", "")[:16]
+    verdict = "pass" if (result.get("ok") and result.get("cpr_dual_verified")) else "fail"
+    cpr_ref = f"{sha16}:{verdict}" if len(sha16) == 16 else ""
+    msg = (
+        f"kvm-exec ok={result.get('ok')} rc={result.get('exit_code')} "
+        f"ms={result.get('wall_ms')} dual={result.get('cpr_dual_verified')} "
+        f"egress={len(result.get('egress') or [])}"
+    )
+    cmd = [
+        gy_bin,
+        "emit",
+        "--topic",
+        "verify",
+        "--src",
+        "mandala-ctl",
+        "--sutra",
+        "證",
+        "--prov",
+        "computed",
+        "--truncate",
+        "--msg",
+        msg,
+    ]
+    if cpr_ref:
+        cmd.extend(["--cpr", cpr_ref])
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
