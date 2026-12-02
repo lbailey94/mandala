@@ -37,6 +37,7 @@ if str(ROOT) not in sys.path:
 
 from gate_lite.billing import reconstruct_billing_from_bundles
 from gate_lite.dual_verify import discover_rust_verifier
+from gate_lite.homeostat import evaluate_homeostat
 from gate_lite.orchestrator import FirecrackerSnapRunner, Orchestrator
 
 DEFAULT_SNAP_DIR = Path(
@@ -188,6 +189,8 @@ def run_soak(
     duration_sec: float | None,
     concurrency: int,
     verify_sample_every: int = 1,
+    save_receipts_dir: Path | None = None,
+    max_saved_receipts: int = 200,
 ) -> dict:
     fc_bin = str(Path(shutil.which("firecracker") or "").resolve())
     if not Path(fc_bin).is_file():
@@ -267,6 +270,17 @@ def run_soak(
         rust_verifier_bin=rust_bin,
         require_rust=(rust_bin is not None),
     )
+    if save_receipts_dir is not None and bundles_to_verify:
+        save_receipts_dir.mkdir(parents=True, exist_ok=True)
+        for bundle in bundles_to_verify:
+            tid = str(bundle.get("task_id") or f"task-{time.time_ns()}").replace("/", "_").replace(":", "_")
+            out_p = save_receipts_dir / f"{tid}.json"
+            out_p.write_text(json.dumps(bundle, sort_keys=True) + "\n", encoding="utf-8")
+        # Keep directory bounded so a 72h timer never fills disk.
+        existing = sorted(save_receipts_dir.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        if max_saved_receipts > 0 and len(existing) > max_saved_receipts:
+            for old in existing[: len(existing) - max_saved_receipts]:
+                old.unlink(missing_ok=True)
     gc.collect()
     after = _host_snapshot(snap_dir)
 
@@ -335,6 +349,83 @@ def run_soak(
     }
 
 
+def _load_or_init_checkpoint(path: Path, *, max_hours: float) -> dict:
+    now = round(time.time(), 2)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema") == "mandala.soak_m10_rolling.v1":
+                return data
+        except (OSError, ValueError):
+            pass
+    return {
+        "schema": "mandala.soak_m10_rolling.v1",
+        "started_at": now,
+        "updated_at": now,
+        "target_hours": max_hours,
+        "completed_window": False,
+        "runs_executed": 0,
+        "runs_skipped": 0,
+        "total_completed_cycles": 0,
+        "total_failed_cycles": 0,
+        "total_dual_verified_bundles": 0,
+        "total_usd_minor": 0,
+        "all_zero_host_drift": True,
+        "all_billing_reconciled": True,
+        "recent_ticks": [],
+    }
+
+
+def _save_checkpoint_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _record_checkpoint_tick(
+    ckpt_path: Path,
+    *,
+    max_hours: float,
+    tick: dict,
+    executed_rep: dict | None = None,
+) -> dict:
+    ckpt = _load_or_init_checkpoint(ckpt_path, max_hours=max_hours)
+    now = round(time.time(), 2)
+    ckpt["updated_at"] = now
+    ckpt["elapsed_hours"] = round(max(0.0, (now - float(ckpt["started_at"])) / 3600.0), 3)
+    if max_hours > 0 and ckpt["elapsed_hours"] >= max_hours:
+        ckpt["completed_window"] = True
+    if executed_rep is not None:
+        ckpt["runs_executed"] = int(ckpt.get("runs_executed", 0)) + 1
+        ckpt["total_completed_cycles"] = int(ckpt.get("total_completed_cycles", 0)) + int(
+            executed_rep.get("completed_cycles", 0)
+        )
+        ckpt["total_failed_cycles"] = int(ckpt.get("total_failed_cycles", 0)) + int(
+            executed_rep.get("failed_cycles", 0)
+        )
+        m9 = executed_rep.get("m9_billing") or {}
+        ckpt["total_dual_verified_bundles"] = int(ckpt.get("total_dual_verified_bundles", 0)) + int(
+            m9.get("dual_verified_count", 0)
+        )
+        ckpt["total_usd_minor"] = int(ckpt.get("total_usd_minor", 0)) + int(
+            (m9.get("reconstructed_grand_totals") or {}).get("USD", 0)
+        )
+        hd = executed_rep.get("host_drift") or {}
+        if not hd.get("zero_host_drift", False):
+            ckpt["all_zero_host_drift"] = False
+        if not m9.get("reconciled", False):
+            ckpt["all_billing_reconciled"] = False
+    else:
+        ckpt["runs_skipped"] = int(ckpt.get("runs_skipped", 0)) + 1
+
+    ticks = list(ckpt.get("recent_ticks") or [])
+    ticks.append(tick)
+    ckpt["recent_ticks"] = ticks[-50:]
+    _save_checkpoint_atomic(ckpt_path, ckpt)
+    return ckpt
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="M10 Firecracker KVM churn soak + M9 billing reconciliation")
     ap.add_argument("--snap-dir", default=str(DEFAULT_SNAP_DIR))
@@ -342,8 +433,77 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--duration-sec", type=float, default=None, help="wall-clock soak duration (e.g. 259200 for 72h)")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--verify-every", type=int, default=1, help="verify every Nth bundle in M9 billing reconstruction")
+    ap.add_argument("--lakshmi-gate", action="store_true", help="skip batch cleanly unless Lakshmi regime is optimal")
+    ap.add_argument("--lakshmi-dir", default=None, help="override Lakshmi state dir for homeostat gate")
+    ap.add_argument("--checkpoint-file", default=None, help="rolling JSON checkpoint path for multi-day timer soaks")
+    ap.add_argument("--max-hours", type=float, default=72.0, help="rolling soak window cap in hours (0=unlimited)")
+    ap.add_argument("--save-receipts-dir", default=None, help="optional directory for rolling verified CPR bundles")
+    ap.add_argument("--max-saved-receipts", type=int, default=200, help="max receipt bundles retained in --save-receipts-dir")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args(argv)
+
+    ckpt_path = Path(args.checkpoint_file).expanduser() if args.checkpoint_file else None
+    if ckpt_path is not None and args.max_hours > 0 and ckpt_path.is_file():
+        existing_ckpt = _load_or_init_checkpoint(ckpt_path, max_hours=args.max_hours)
+        elapsed_h = (time.time() - float(existing_ckpt["started_at"])) / 3600.0
+        if existing_ckpt.get("completed_window") or elapsed_h >= args.max_hours:
+            existing_ckpt["completed_window"] = True
+            existing_ckpt["elapsed_hours"] = round(elapsed_h, 3)
+            _save_checkpoint_atomic(ckpt_path, existing_ckpt)
+            out = {
+                "schema": "mandala.soak_m10.v1",
+                "ok": True,
+                "skipped": True,
+                "skip_reason": "soak_window_completed",
+                "checkpoint_file": str(ckpt_path),
+                "elapsed_hours": existing_ckpt["elapsed_hours"],
+                "total_completed_cycles": existing_ckpt["total_completed_cycles"],
+            }
+            print(json.dumps(out, indent=2))
+            return 0
+
+    homeostat = None
+    if args.lakshmi_gate:
+        homeostat = evaluate_homeostat(args.lakshmi_dir)
+        regime = str(homeostat.get("regime") or "unknown")
+        if regime != "optimal":
+            tick = {
+                "ts": round(time.time(), 2),
+                "status": "skipped",
+                "reason": f"lakshmi_regime_{regime}",
+                "harmony_score": homeostat.get("harmony_score"),
+            }
+            ckpt_summary = (
+                _record_checkpoint_tick(ckpt_path, max_hours=args.max_hours, tick=tick, executed_rep=None)
+                if ckpt_path is not None
+                else None
+            )
+            rep = {
+                "schema": "mandala.soak_m10.v1",
+                "ok": True,
+                "skipped": True,
+                "skip_reason": f"lakshmi_regime_not_optimal ({regime})",
+                "lakshmi": {
+                    "regime": regime,
+                    "harmony_score": homeostat.get("harmony_score"),
+                    "feed_ok": homeostat.get("feed_ok"),
+                    "stale": homeostat.get("stale"),
+                },
+            }
+            if ckpt_summary is not None:
+                rep["rolling_checkpoint"] = {
+                    "path": str(ckpt_path),
+                    "runs_executed": ckpt_summary["runs_executed"],
+                    "runs_skipped": ckpt_summary["runs_skipped"],
+                    "total_completed_cycles": ckpt_summary["total_completed_cycles"],
+                    "elapsed_hours": ckpt_summary["elapsed_hours"],
+                }
+            txt = json.dumps(rep, indent=2)
+            if args.out_json:
+                Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+                Path(args.out_json).write_text(txt + "\n", encoding="utf-8")
+            print(txt)
+            return 0
 
     rep = run_soak(
         snap_dir=Path(args.snap_dir).expanduser(),
@@ -351,7 +511,36 @@ def main(argv: list[str] | None = None) -> int:
         duration_sec=args.duration_sec,
         concurrency=args.concurrency,
         verify_sample_every=args.verify_every,
+        save_receipts_dir=Path(args.save_receipts_dir).expanduser() if args.save_receipts_dir else None,
+        max_saved_receipts=args.max_saved_receipts,
     )
+    if homeostat is not None:
+        rep["lakshmi"] = {
+            "regime": homeostat.get("regime"),
+            "harmony_score": homeostat.get("harmony_score"),
+            "feed_ok": homeostat.get("feed_ok"),
+        }
+    if ckpt_path is not None:
+        tick = {
+            "ts": round(time.time(), 2),
+            "status": "ok" if rep["ok"] else "failed",
+            "completed_cycles": rep["completed_cycles"],
+            "failed_cycles": rep["failed_cycles"],
+            "p50_ms": rep["latency_ms"]["p50"],
+            "zero_host_drift": rep["host_drift"]["zero_host_drift"],
+            "statement_sha256": rep["m9_billing"]["statement_sha256"],
+        }
+        ckpt_summary = _record_checkpoint_tick(
+            ckpt_path, max_hours=args.max_hours, tick=tick, executed_rep=rep
+        )
+        rep["rolling_checkpoint"] = {
+            "path": str(ckpt_path),
+            "runs_executed": ckpt_summary["runs_executed"],
+            "runs_skipped": ckpt_summary["runs_skipped"],
+            "total_completed_cycles": ckpt_summary["total_completed_cycles"],
+            "total_failed_cycles": ckpt_summary["total_failed_cycles"],
+            "elapsed_hours": ckpt_summary["elapsed_hours"],
+        }
     txt = json.dumps(rep, indent=2)
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

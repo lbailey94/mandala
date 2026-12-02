@@ -249,6 +249,18 @@ def main(argv=None) -> int:
     vd.add_argument("--rust-verifier", default=None)
     vd.add_argument("--require-rust", action="store_true")
 
+    bl = sub.add_parser(
+        "billing",
+        help="Reconstruct M9 dual-verified per-tenant/per-rail billing statement from signed CPR 0.5 receipt bundles",
+    )
+    bl.add_argument("--receipts-dir", default=None, help="directory containing signed CPR JSON receipt bundles")
+    bl.add_argument("--bundle", action="append", default=[], help="explicit CPR JSON bundle path (repeatable)")
+    bl.add_argument("--rust-verifier", default=None, help="override independent Rust continuity-receipt-verify binary")
+    bl.add_argument("--require-rust", action="store_true", help="fail closed if independent Rust verifier is unavailable")
+    bl.add_argument("--allow-empty", action="store_true", help="succeed with empty statement if no bundles are found")
+    bl.add_argument("--summary-only", action="store_true", help="omit line_items from stdout (still written to --out-json)")
+    bl.add_argument("--out-json", default=None, help="atomically write full mandala.billing_statement.v1 JSON to path")
+
     sc = sub.add_parser("sangha-compile", help="Compile Sangha claims into VFS mounts & Landlock --ro/--rw flags")
     sc.add_argument("--agent", required=True)
     sc.add_argument("--rw", action="append", default=[])
@@ -384,6 +396,61 @@ def main(argv=None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0 if out["trusted"] else 1
+
+    if args.cmd == "billing":
+        from gate_lite.billing import reconstruct_billing_from_bundles  # noqa: PLC0415
+
+        bundle_paths: list[Path] = []
+        load_errors: list[str] = []
+        if args.receipts_dir:
+            rdir = Path(args.receipts_dir).expanduser()
+            if not rdir.is_dir():
+                print(json.dumps({"error": f"receipts directory not found: {rdir}"}), file=sys.stderr)
+                return 2
+            bundle_paths.extend(sorted(p for p in rdir.rglob("*.json") if p.is_file()))
+        for bp in args.bundle:
+            p = Path(bp).expanduser()
+            if not p.is_file():
+                load_errors.append(f"{p}: bundle file not found")
+            else:
+                bundle_paths.append(p)
+        if not args.receipts_dir and not args.bundle:
+            print(json.dumps({"error": "provide --receipts-dir and/or --bundle"}), file=sys.stderr)
+            return 2
+
+        bundles: list[dict] = []
+        for p in bundle_paths:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not isinstance(data.get("receipts"), list):
+                    load_errors.append(f"{p.name}: not a valid CPR receipt bundle object")
+                else:
+                    bundles.append(data)
+            except (OSError, ValueError) as exc:
+                load_errors.append(f"{p.name}: unreadable JSON ({exc})")
+
+        stmt = reconstruct_billing_from_bundles(
+            bundles,
+            rust_verifier_bin=args.rust_verifier,
+            require_rust=args.require_rust,
+        )
+        if load_errors:
+            stmt["errors"] = [*load_errors, *stmt["errors"]]
+            stmt["verified"] = False
+        if not bundles and not args.allow_empty:
+            stmt["errors"] = ["no receipt bundles found", *stmt["errors"]]
+            stmt["verified"] = False
+        if args.out_json:
+            out_path = Path(args.out_json).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_suffix(out_path.suffix + f".tmp.{os.getpid()}")
+            tmp_path.write_text(json.dumps(stmt, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, out_path)
+        display = dict(stmt)
+        if args.summary_only:
+            display.pop("line_items", None)
+        print(json.dumps(display, indent=2))
+        return 0 if stmt["verified"] else 1
 
     if args.cmd == "sangha-compile":
         claims = json.loads(Path(args.claims_json).read_text(encoding="utf-8")) if args.claims_json else []

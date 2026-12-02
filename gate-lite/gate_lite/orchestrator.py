@@ -70,11 +70,17 @@ PROFILE_AUX_SERVICE_SHA256 = {
 }
 _CPUSET_RE = re.compile(r"^[0-9]+(?:[-,][0-9]+)*$")
 PROFILE_BWRAP_SHA256 = "sha256:e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71"
+# Reviewed bwrap digests: Ubuntu 24.04 (0.9.0) + Debian 13 VPS (0.12.0-1~deb13u1)
+PROFILE_BWRAP_REVIEWED_SHA256S = frozenset({
+    PROFILE_BWRAP_SHA256,
+    "sha256:573236e5328ac2ebb08f59ae3a9805b4f8d12bdef14be8af4450d5463294985f",
+})
 PROFILE_JQ_SHA256 = "sha256:59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566"
-# Reviewed Ubuntu 24.04 security-patched jq digests (1.7.1-3ubuntu0.24.04.1 & .3)
+# Reviewed jq digests: Ubuntu 24.04.1/.3 + Debian 13 VPS (1.7.1-6+deb13u4)
 PROFILE_JQ_REVIEWED_SHA256S = frozenset({
     PROFILE_JQ_SHA256,
     "sha256:db2438d431415bf932146d36a202e89a1d34650b383dfa86bd5a9e7189dfcdd5",
+    "sha256:b0b41584d8c82894b00e6963b1ec25ee8a22645993796eb373fea831c34a30be",
 })
 PROFILE_ID_LANDLOCK = "urn:mandala:runner-profile:landlock-wm-v1"
 PROFILE_WRAPPER_LANDLOCK_SHA256 = "sha256:5ab3e88b48b29de63ba891417800a751ae45152209d4ae6bb12696c8f926b8b8"
@@ -84,7 +90,8 @@ PROFILE_ID_BWRAP_LANDLOCK = "urn:mandala:runner-profile:bwrap-landlock-v1"
 PROFILE_WRAPPER_BWRAP_LANDLOCK_SHA256 = "sha256:96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841"
 PROFILE_ID_FC = "urn:mandala:runner-profile:firecracker-snap-v1"
 PROFILE_WRAPPER_FC_SHA256 = "sha256:b1ee8dd21d23b4eb91ab4b7870912001157530c890a74c37d4577520a4f8bbb9"
-PROFILE_FC_API_EXEC_SHA256 = "sha256:793e89f163bd8ef8d30e4df0727b673bfe2c3f0a8f7bb697848624297ed039a4"
+PROFILE_FC_API_EXEC_SHA256 = "sha256:8d872d42aaa6caa1b67eb11a8864ece3ae0907c4cadde7693e0503eae5b22880"
+PROFILE_VSOCK_EGRESS_PROXY_SHA256 = "sha256:64a6f5b79a09a88b0cf52f0a984fad3a950a107d82d2fc37ad776b2657233152"
 FC_REQUIRED_ARTIFACTS = ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
 GATE_CLASS = "gate-lite"
 BLOCKED_STATES = ("terminated", "expired", "denied", "frozen", "receipt_incomplete")
@@ -303,7 +310,12 @@ def _plan_envelope(plan: dict) -> str:
     return json.dumps(envelope)
 
 
-def _egress_outcomes_from_log(plan: dict, log_path) -> list[dict] | None:
+def _egress_outcomes_from_log(
+    plan: dict,
+    log_path,
+    *,
+    enforcer: str = "unix-proxy-allowlist",
+) -> list[dict] | None:
     """Build enforced egress outcomes from the wrapper's proxy log.
 
     Returns None only when no egress log was requested. Once a log path was
@@ -321,7 +333,7 @@ def _egress_outcomes_from_log(plan: dict, log_path) -> list[dict] | None:
                 "bytes": 0,
                 "allowed": False,
                 "enforced": False,
-                "enforcer": "unix-proxy-allowlist",
+                "enforcer": enforcer,
                 "evidence_error": reason,
             }
             for destination in plan.get("declared") or []
@@ -458,7 +470,7 @@ def _egress_outcomes_from_log(plan: dict, log_path) -> list[dict] | None:
                 "bytes_in": bytes_in,
                 "allowed": True,
                 "enforced": True,
-                "enforcer": "unix-proxy-allowlist",
+                "enforcer": enforcer,
             })
         elif matched_denies:
             entries.append({
@@ -466,7 +478,7 @@ def _egress_outcomes_from_log(plan: dict, log_path) -> list[dict] | None:
                 "bytes": 0,
                 "allowed": False,
                 "enforced": True,
-                "enforcer": "unix-proxy-allowlist",
+                "enforcer": enforcer,
                 "denied_reason": matched_denies[0][1]["reason"],
             })
         else:
@@ -475,7 +487,7 @@ def _egress_outcomes_from_log(plan: dict, log_path) -> list[dict] | None:
                 "bytes": 0,
                 "allowed": True,
                 "enforced": True,
-                "enforcer": "unix-proxy-allowlist",
+                "enforcer": enforcer,
             })
     for key, deny in denies.items():
         if key not in declared_keys and (key[0], None) not in declared_keys:
@@ -484,7 +496,7 @@ def _egress_outcomes_from_log(plan: dict, log_path) -> list[dict] | None:
                 "bytes": 0,
                 "allowed": False,
                 "enforced": True,
-                "enforcer": "unix-proxy-allowlist",
+                "enforcer": enforcer,
                 "denied_reason": deny["reason"],
             })
     return entries
@@ -637,6 +649,8 @@ class SandboxRunner:
     @staticmethod
     def _dep_digest_allowed(name: str, observed: str, expected: str) -> bool:
         if observed == expected:
+            return True
+        if name == "bwrap" and expected == PROFILE_BWRAP_SHA256 and observed in PROFILE_BWRAP_REVIEWED_SHA256S:
             return True
         if name == "jq" and expected == PROFILE_JQ_SHA256 and observed in PROFILE_JQ_REVIEWED_SHA256S:
             return True
@@ -1109,6 +1123,37 @@ class FirecrackerSnapRunner(SandboxRunner):
             self._fc_api_exec_mod = mod
         return self._fc_api_exec_mod
 
+    def _verify_vsock_egress_proxy(self) -> None:
+        gate_root = Path(self.runner_path).resolve().parents[2]
+        vsock_proxy = gate_root / "tools" / "mandala-vsock-egress-proxy.py"
+        if not vsock_proxy.is_file():
+            raise RunnerProfileError(
+                "runner dependency identity mismatch: mandala-vsock-egress-proxy.py",
+                code="runner_dependency_mismatch",
+                expected=PROFILE_VSOCK_EGRESS_PROXY_SHA256,
+                found="missing",
+                action="restore the reviewed mandala-vsock-egress-proxy.py sidecar and retry",
+            )
+        digest = self._digest_stat_cached(str(vsock_proxy))
+        if digest != PROFILE_VSOCK_EGRESS_PROXY_SHA256:
+            raise RunnerProfileError(
+                "runner dependency identity mismatch: mandala-vsock-egress-proxy.py",
+                code="runner_dependency_mismatch",
+                expected=PROFILE_VSOCK_EGRESS_PROXY_SHA256,
+                found=digest,
+                action="restore the reviewed mandala-vsock-egress-proxy.py sidecar and retry",
+            )
+        core_proxy = gate_root / "tools" / "mandala-egress-proxy.py"
+        expected_core = PROFILE_EGRESS_SIDECAR_SHA256["mandala-egress-proxy.py"]
+        if not core_proxy.is_file() or self._digest_stat_cached(str(core_proxy)) != expected_core:
+            raise RunnerProfileError(
+                "runner dependency identity mismatch: mandala-egress-proxy.py",
+                code="runner_dependency_mismatch",
+                expected=expected_core,
+                found=self._digest_stat_cached(str(core_proxy)) if core_proxy.is_file() else "missing",
+                action="restore the reviewed mandala-egress-proxy.py sidecar and retry",
+            )
+
     def run(self, slot: dict, payload_ref: str, on_spawn=None) -> ExecResult:
         self._require_profile()
         if (
@@ -1125,6 +1170,33 @@ class FirecrackerSnapRunner(SandboxRunner):
                 snap_root = Path(self._fc_snapshot_dir)
                 ws_raw = plan.get("workspace")
                 ws_path = Path(ws_raw) if isinstance(ws_raw, str) and ws_raw.strip() else None
+
+                egress_allow: list[str] | None = None
+                egress_log_dir: Path | None = None
+                egress_log_path: Path | None = None
+                if plan.get("net"):
+                    declared = list(plan.get("declared") or [])
+                    if not declared:
+                        return self._result(
+                            plan,
+                            64,
+                            b"",
+                            b"firecracker-snap-v1: net requested without a declared egress allowlist\n",
+                            egress=[
+                                {
+                                    "destination": "*",
+                                    "bytes": 0,
+                                    "allowed": False,
+                                    "enforced": True,
+                                    "enforcer": "vsock-proxy-allowlist",
+                                    "denied_reason": "empty-allowlist",
+                                }
+                            ],
+                        )
+                    self._verify_vsock_egress_proxy()
+                    egress_allow = declared
+                    egress_log_dir = Path(tempfile.mkdtemp(prefix="mandala-vsock-egress-log-"))
+                    egress_log_path = egress_log_dir / "egress.jsonl"
                 try:
                     rc, out = mod.exec_in_snapshot(
                         fc_bin=str(self._fc_bin),
@@ -1137,10 +1209,31 @@ class FirecrackerSnapRunner(SandboxRunner):
                         on_spawn=on_spawn,
                         workspace=ws_path,
                         rw=bool(plan.get("rw", True)),
+                        egress_allow=egress_allow,
+                        egress_log=egress_log_path,
                     )
-                    return self._result(plan, rc, out, b"")
+                    egress = None
+                    if egress_log_path is not None:
+                        egress = _egress_outcomes_from_log(
+                            plan,
+                            egress_log_path,
+                            enforcer="vsock-proxy-allowlist",
+                        )
+                        if any(entry.get("evidence_error") for entry in (egress or [])):
+                            rc = 125
+                    return self._result(plan, rc, out, b"", egress=egress)
                 except TimeoutError:
-                    return self._result(plan, 137, b"", b"", killed_by="wall")
+                    egress = None
+                    if egress_log_path is not None:
+                        egress = _egress_outcomes_from_log(
+                            plan,
+                            egress_log_path,
+                            enforcer="vsock-proxy-allowlist",
+                        )
+                    return self._result(plan, 137, b"", b"", killed_by="wall", egress=egress)
+                finally:
+                    if egress_log_dir is not None:
+                        shutil.rmtree(egress_log_dir, ignore_errors=True)
         return super().run(slot, payload_ref, on_spawn=on_spawn)
 
 

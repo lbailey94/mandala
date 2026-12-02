@@ -29,6 +29,8 @@ def discover_rust_verifier(explicit_path: str | Path | None = None) -> Path | No
     candidates.append(
         repo_root / "continuity-receipt" / "rust" / "target" / "release" / "continuity-receipt-verify"
     )
+    candidates.append(Path.home() / ".local" / "bin" / "continuity-receipt-verify")
+    candidates.append(Path("/usr/local/bin/continuity-receipt-verify"))
     for cand in candidates:
         try:
             if cand.is_file() and os.access(cand, os.X_OK):

@@ -39,6 +39,7 @@ VIRTIO_BLK_AUTO_THRESHOLD = 4096
 CHUNK_RAW_BYTES = 1024  # 2048 hex chars + prefix < 4096B Linux N_TTY ICANON limit
 
 MANDALA_VSOCK_PORT = 5252
+MANDALA_VSOCK_EGRESS_PORT = 5253
 OP_EXEC = 0x01
 OP_WS_MOUNT_RO = 0x02
 OP_WS_MOUNT_RW = 0x03
@@ -413,6 +414,20 @@ def _extract_virtio_blk_image(img: Path, tmp_dir: Path, ws_dir: Path, initial_fi
     return _apply_returned_files(ws_dir, initial_files, returned)
 
 
+def _load_vsock_egress_proxy_cls():
+    import importlib.util  # noqa: PLC0415
+
+    proxy_path = Path(__file__).resolve().parents[2] / "tools" / "mandala-vsock-egress-proxy.py"
+    if not proxy_path.is_file():
+        raise FileNotFoundError(f"vsock egress proxy missing: {proxy_path}")
+    spec = importlib.util.spec_from_file_location("_mandala_vsock_egress_proxy", str(proxy_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot import {proxy_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.VsockEgressProxy
+
+
 def exec_in_snapshot(
     *,
     fc_bin: str,
@@ -427,6 +442,9 @@ def exec_in_snapshot(
     rw: bool = False,
     ws_transport: str = "auto",
     control_transport: str | None = None,
+    egress_allow: list[str] | None = None,
+    egress_log: Path | None = None,
+    egress_port: int = MANDALA_VSOCK_EGRESS_PORT,
     stats_out: dict | None = None,
 ) -> tuple[int, bytes]:
     t_total = time.perf_counter()
@@ -484,6 +502,18 @@ def exec_in_snapshot(
                 on_spawn(proc.pid, os.getpgid(proc.pid), None)
             except OSError:
                 pass
+        egress_proxy = None
+        if egress_allow is not None:
+            if egress_log is None:
+                raise ValueError("egress_log is required when egress_allow is provided")
+            proxy_cls = _load_vsock_egress_proxy_cls()
+            egress_proxy = proxy_cls(
+                vsock_uds=vsock_uds,
+                port=egress_port,
+                allow=list(egress_allow),
+                log_path=egress_log,
+            )
+            egress_proxy.start()
         vsock_conn: socket.socket | None = None
         try:
             _wait_socket(sock, timeout_s=5.0)
@@ -642,6 +672,8 @@ def exec_in_snapshot(
                         pipe.close()
                     except OSError:
                         pass
+            if egress_proxy is not None:
+                egress_proxy.stop()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -654,10 +686,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout-s", type=float, default=15.0)
     ap.add_argument("--ws-transport", default="auto", choices=("auto", "virtio-blk", "vsock", "ttyS0"))
     ap.add_argument("--control-transport", default=None, choices=("auto", "vsock", "ttyS0"))
+    ap.add_argument("--egress-allow", action="append", default=None)
+    ap.add_argument("--egress-log", default=None)
     args = ap.parse_args(argv)
 
     payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
     ws_str = str(payload.get("workspace") or "").strip()
+    egress_allow = args.egress_allow if args.egress_allow is not None else (
+        list(payload.get("egress") or []) if payload.get("net") else None
+    )
+    egress_log_raw = args.egress_log or os.environ.get("MANDALA_EGRESS_LOG")
     rc, out_bytes = exec_in_snapshot(
         fc_bin=args.fc_bin,
         vmstate=Path(args.vmstate),
@@ -670,6 +708,8 @@ def main(argv: list[str] | None = None) -> int:
         rw=bool(payload.get("rw", False)),
         ws_transport=args.ws_transport,
         control_transport=args.control_transport,
+        egress_allow=egress_allow,
+        egress_log=Path(egress_log_raw) if egress_log_raw else None,
     )
     if out_bytes:
         sys.stdout.buffer.write(out_bytes)
