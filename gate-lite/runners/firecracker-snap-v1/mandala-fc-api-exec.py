@@ -136,6 +136,8 @@ def _collect_host_workspace(
     for root, dirs, filenames in os.walk(ws_resolved, followlinks=False):
         dirs[:] = sorted(d for d in dirs if d != ".git" and not (Path(root) / d).is_symlink())
         for fname in sorted(filenames):
+            if fname == ".git":
+                continue
             fpath = Path(root) / fname
             if fpath.is_symlink() or not fpath.is_file():
                 continue

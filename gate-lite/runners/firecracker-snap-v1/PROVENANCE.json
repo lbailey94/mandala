@@ -7,7 +7,7 @@
   "receipt_package": "continuity-receipt==0.5.0",
   "dependencies": {
     "jq": "59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566",
-    "mandala-fc-api-exec.py": "f35c50bd05ffd57358263fcd3586c027548950af4a2c5a2e4a7f285f12ff076c",
+    "mandala-fc-api-exec.py": "793e89f163bd8ef8d30e4df0727b673bfe2c3f0a8f7bb697848624297ed039a4",
     "mandala-guest-init.c": "c573fa4265f3086c826f652385790388e4e3fefab2dcf7838629afea6e44cfab"
   },
   "required_vm_artifacts": [
