@@ -569,15 +569,20 @@ def main(argv: list[str] | None = None) -> int:
             "total_failed_cycles": ckpt_summary["total_failed_cycles"],
             "elapsed_hours": ckpt_summary["elapsed_hours"],
         }
-        # Best-effort Gan Ying v2 soak.heartbeat emit (0ms overhead, CI-safe)
+        # Best-effort Gan Ying v2 soak.heartbeat emit (prefer 1.9ms Safe-Rust wm-ganying-emit, CI-safe)
         if os.environ.get("WM_GANYING_DISABLE") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
-            gy_bin = Path.home() / ".local" / "bin" / "wm-ganying"
-            if gy_bin.is_file():
+            fast_bin = shutil.which("wm-ganying-emit") or str(Path.home() / ".local" / "bin" / "wm-ganying-emit")
+            if Path(fast_bin).is_file() and os.access(fast_bin, os.X_OK):
+                cmd_prefix = [fast_bin]
+            else:
+                gy_bin = shutil.which("wm-ganying") or str(Path.home() / ".local" / "bin" / "wm-ganying")
+                cmd_prefix = [gy_bin, "emit"] if Path(gy_bin).is_file() and os.access(gy_bin, os.X_OK) else []
+            if cmd_prefix:
                 try:
                     stmt_sha = str(rep["m9_billing"].get("statement_sha256") or "").replace("sha256:", "")[:16]
                     cpr_ref = f"{stmt_sha}:{'pass' if rep['ok'] else 'fail'}" if len(stmt_sha) == 16 else ""
                     gcmd = [
-                        str(gy_bin), "emit",
+                        *cmd_prefix,
                         "--topic", "soak.heartbeat",
                         "--src", "mandala-soak",
                         "--sutra", "證",
@@ -591,8 +596,8 @@ def main(argv: list[str] | None = None) -> int:
                     ]
                     if cpr_ref:
                         gcmd.extend(["--cpr", cpr_ref])
-                    subprocess.Popen(gcmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                except OSError:
+                    subprocess.run(gcmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+                except (OSError, subprocess.SubprocessError):
                     pass
     txt = json.dumps(rep, indent=2)
     if args.out_json:
