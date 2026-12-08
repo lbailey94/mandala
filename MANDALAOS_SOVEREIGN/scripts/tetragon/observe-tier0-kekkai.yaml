@@ -1,0 +1,56 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "observe-tier0-kekkai"
+spec:
+  # Tier-0 Kekkai observe-only telemetry policy (Yama v0 discipline).
+  # Strictly observe-only: zero Override, Sigkill, or Signal actions.
+  # Records sensitive credential/proc file opens and process execution telemetry
+  # for downstream collector / policy evaluation without kernel-side blocking.
+  kprobes:
+  - call: "security_file_open"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: "Postfix"
+        values:
+        - "/etc/shadow"
+        - "/etc/gshadow"
+        - "/.aws/credentials"
+    - matchArgs:
+      - index: 0
+        operator: "SubString"
+        values:
+        - "/.ssh/"
+        - "/.config/whitemagic/"
+    - matchArgs:
+      - index: 0
+        operator: "Prefix"
+        values:
+        - "/proc/"
+  - call: "security_bprm_check"
+    syscall: false
+    args:
+    - index: 0
+      type: "linux_binprm"
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: "Prefix"
+        values:
+        - "/"
+  - call: "sys_execve"
+    syscall: true
+    args:
+    - index: 0
+      type: "string"
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: "NotEqual"
+        values:
+        - ""
