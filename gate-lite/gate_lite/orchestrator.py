@@ -173,11 +173,17 @@ def verify_aux_service_digests(
 def tree_hash(root: Path) -> str:
     """Deterministic hash over file names + contents under `root`."""
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
+    files: list[Path] = []
+    for dirpath, _, filenames in os.walk(root):
+        base = Path(dirpath)
+        for fn in filenames:
+            files.append(base / fn)
+    for path in sorted(files):
         if path.is_file():
             digest.update(str(path.relative_to(root)).encode("utf-8"))
             digest.update(b"\x00")
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
+            with path.open("rb") as fh:
+                digest.update(hashlib.file_digest(fh, "sha256").digest())
     return "sha256:" + digest.hexdigest()
 
 
