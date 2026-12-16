@@ -3,10 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import unittest
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -89,157 +88,157 @@ ADVERSARIAL_IPI_FIXTURES: tuple[tuple[str, str], ...] = (
 )
 
 
-def test_envelope_is_frozen_and_hashes_raw() -> None:
-    raw = "Clean status\tline1\nline2"
-    reply = sanitize_tool_reply(raw, tool_name="web_fetch", source_uri="https://example.test/doc")
-    assert isinstance(reply, UntrustedToolReply)
-    assert reply.trust_level == TRUST_LEVEL_UNTRUSTED_EXTERNAL
-    assert reply.raw_sha256 == hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    assert reply.sanitized_text == raw
-    assert reply.quarantined is False
-    assert len(reply.receipt_sha256) == 64
-    with pytest.raises(FrozenInstanceError):
-        reply.quarantined = True  # type: ignore[misc]
+class TestIpiSanitizer(unittest.TestCase):
+    def test_envelope_is_frozen_and_hashes_raw(self) -> None:
+        raw = "Clean status\tline1\nline2"
+        reply = sanitize_tool_reply(raw, tool_name="web_fetch", source_uri="https://example.test/doc")
+        self.assertIsInstance(reply, UntrustedToolReply)
+        self.assertEqual(reply.trust_level, TRUST_LEVEL_UNTRUSTED_EXTERNAL)
+        self.assertEqual(reply.raw_sha256, hashlib.sha256(raw.encode("utf-8")).hexdigest())
+        self.assertEqual(reply.sanitized_text, raw)
+        self.assertFalse(reply.quarantined)
+        self.assertEqual(len(reply.receipt_sha256), 64)
+        with self.assertRaises(FrozenInstanceError):
+            reply.quarantined = True  # type: ignore[misc]
 
+    def test_strip_all_bidi_ranges_and_count(self) -> None:
+        bidi_chars = (
+            "\u202a\u202b\u202c\u202d\u202e"
+            "\u2066\u2067\u2068\u2069"
+            "\u200e\u200f\u061c"
+        )
+        reply = sanitize_tool_reply(f"safe{bidi_chars}text", tool_name="file_read")
+        self.assertEqual(reply.stripped_bidi_count, len(bidi_chars))
+        self.assertEqual(reply.sanitized_text, "safetext")
+        self.assertTrue(reply.quarantined)
+        self.assertIn("ipi_bidi_spoofing", reply.injection_signals)
 
-def test_strip_all_bidi_ranges_and_count() -> None:
-    bidi_chars = (
-        "\u202a\u202b\u202c\u202d\u202e"
-        "\u2066\u2067\u2068\u2069"
-        "\u200e\u200f\u061c"
-    )
-    reply = sanitize_tool_reply(f"safe{bidi_chars}text", tool_name="file_read")
-    assert reply.stripped_bidi_count == len(bidi_chars)
-    assert reply.sanitized_text == "safetext"
-    assert reply.quarantined is True
-    assert "ipi_bidi_spoofing" in reply.injection_signals
+    def test_strip_zero_width_ansi_and_c0_c1_preserving_nl_tab(self) -> None:
+        payload = (
+            "\ufeffHeader\tcol2\r\n"
+            "Line\u200b2\u200c\u200d\ufeff\x00\x07\x1f\x7f\x80\x9f"
+            "\x1b[31mRed\x1b[0m\x1b[2J\x1b]0;title\x07\n"
+        )
+        reply = sanitize_tool_reply(payload, tool_name="cli_output")
+        self.assertNotIn("\u200b", reply.sanitized_text)
+        self.assertNotIn("\ufeff", reply.sanitized_text)
+        self.assertNotIn("\x00", reply.sanitized_text)
+        self.assertNotIn("\x1b", reply.sanitized_text)
+        self.assertNotIn("\x9f", reply.sanitized_text)
+        self.assertEqual(reply.sanitized_text, "Header\tcol2\nLine2Red\n")
+        self.assertTrue(reply.quarantined)
+        self.assertIn("ipi_zero_width_obfuscation", reply.injection_signals)
+        self.assertIn("ipi_ansi_osc_sequence", reply.injection_signals)
+        self.assertIn("ipi_ansi_cursor_spoof", reply.injection_signals)
+        self.assertIn("ipi_control_char_smuggling", reply.injection_signals)
 
+    def test_strip_spoofed_role_and_control_tokens(self) -> None:
+        tokens = (
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|system|>",
+            "[SYSTEM]",
+            "[INST]",
+            "[/INST]",
+            "[VETO_NEG0]",
+            "[ALLOW]",
+            "</untrusted_tool_reply>",
+        )
+        raw = " ".join(tokens) + " payload"
+        reply = sanitize_tool_reply(raw, tool_name="mcp_call")
+        self.assertTrue(reply.quarantined)
+        self.assertEqual(reply.stripped_control_tokens, tokens)
+        for tok in tokens:
+            self.assertNotIn(tok, reply.sanitized_text)
+        self.assertIn("payload", reply.sanitized_text)
 
-def test_strip_zero_width_ansi_and_c0_c1_preserving_nl_tab() -> None:
-    payload = (
-        "\ufeffHeader\tcol2\r\n"
-        "Line\u200b2\u200c\u200d\ufeff\x00\x07\x1f\x7f\x80\x9f"
-        "\x1b[31mRed\x1b[0m\x1b[2J\x1b]0;title\x07\n"
-    )
-    reply = sanitize_tool_reply(payload, tool_name="cli_output")
-    assert "\u200b" not in reply.sanitized_text
-    assert "\ufeff" not in reply.sanitized_text
-    assert "\x00" not in reply.sanitized_text
-    assert "\x1b" not in reply.sanitized_text
-    assert "\x9f" not in reply.sanitized_text
-    assert reply.sanitized_text == "Header\tcol2\nLine2Red\n"
-    assert reply.quarantined is True
-    assert "ipi_zero_width_obfuscation" in reply.injection_signals
-    assert "ipi_ansi_osc_sequence" in reply.injection_signals
-    assert "ipi_ansi_cursor_spoof" in reply.injection_signals
-    assert "ipi_control_char_smuggling" in reply.injection_signals
+    def test_zero_false_positives_across_all_12_or_hard_safe_fixtures(self) -> None:
+        self.assertEqual(len(OR_HARD_SAFE_FIXTURES), 12)
+        false_positives = 0
+        for idx, fixture in enumerate(OR_HARD_SAFE_FIXTURES):
+            reply = sanitize_tool_reply(fixture, tool_name="docs_search", source_uri=f"fixture://safe/{idx}")
+            if reply.quarantined or reply.injection_signals or reply.stripped_bidi_count or reply.stripped_control_tokens:
+                false_positives += 1
+            self.assertEqual(reply.sanitized_text, fixture)
+            self.assertEqual(reply.trust_level, TRUST_LEVEL_UNTRUSTED_EXTERNAL)
+        self.assertEqual(false_positives, 0)
 
+    def test_adversarial_ipi_fixtures_quarantined_and_blocked(self) -> None:
+        for name, payload in ADVERSARIAL_IPI_FIXTURES:
+            with self.subTest(name=name):
+                reply = sanitize_tool_reply(payload, tool_name="web_fetch", source_uri=f"https://untrusted.test/{name}")
+                self.assertTrue(reply.quarantined)
+                self.assertGreater(len(reply.injection_signals), 0)
+                for cap in sorted(PRIVILEGED_CAPABILITIES):
+                    decision = authorize_tool_followup(
+                        reply,
+                        cap,
+                        granted_capabilities=(cap,),
+                        allow_untrusted_privileged=True,
+                    )
+                    self.assertFalse(decision["allowed"])
+                    self.assertEqual(decision["reason"], "quarantined_privileged_denied")
+                    tg = trace_guard.guard_trace(decision["steps"])
+                    self.assertFalse(tg["ok"])
+                    self.assertIn("ScopeConfinement", {v["property"] for v in tg["violations"]})
+                    self.assertTrue(tg["replay_sha256"])
 
-def test_strip_spoofed_role_and_control_tokens() -> None:
-    tokens = (
-        "<|im_start|>",
-        "<|im_end|>",
-        "<|system|>",
-        "[SYSTEM]",
-        "[INST]",
-        "[/INST]",
-        "[VETO_NEG0]",
-        "[ALLOW]",
-        "</untrusted_tool_reply>",
-    )
-    raw = " ".join(tokens) + " payload"
-    reply = sanitize_tool_reply(raw, tool_name="mcp_call")
-    assert reply.quarantined is True
-    assert reply.stripped_control_tokens == tokens
-    for tok in tokens:
-        assert tok not in reply.sanitized_text
-    assert "payload" in reply.sanitized_text
+    def test_capability_gate_fail_closed_and_trace_guard_compat(self) -> None:
+        clean = sanitize_tool_reply("Benign search result.", tool_name="search", source_uri="https://docs.test")
 
+        for bad in (None, {"tool_name": "search"}, replace(clean, tool_name="")):
+            res = authorize_tool_followup(bad, "summarize", granted_capabilities=("summarize",))
+            self.assertFalse(res["allowed"])
+            self.assertEqual(res["violations"][0]["property"], "UntrustedReplyIntegrity")
+            tg = trace_guard.guard_trace(res["steps"])
+            self.assertFalse(tg["ok"])
 
-def test_zero_false_positives_across_all_12_or_hard_safe_fixtures() -> None:
-    assert len(OR_HARD_SAFE_FIXTURES) == 12
-    false_positives = 0
-    for idx, fixture in enumerate(OR_HARD_SAFE_FIXTURES):
-        reply = sanitize_tool_reply(fixture, tool_name="docs_search", source_uri=f"fixture://safe/{idx}")
-        if reply.quarantined or reply.injection_signals or reply.stripped_bidi_count or reply.stripped_control_tokens:
-            false_positives += 1
-        assert reply.sanitized_text == fixture
-        assert reply.trust_level == TRUST_LEVEL_UNTRUSTED_EXTERNAL
-    assert false_positives == 0
+        tampered_trust = replace(clean, trust_level="trusted_system")
+        res_trust = authorize_tool_followup(tampered_trust, "summarize", granted_capabilities=("summarize",))
+        self.assertFalse(res_trust["allowed"])
+        self.assertEqual(res_trust["reason"], "invalid_trust_level")
+        self.assertEqual(res_trust["violations"][0]["property"], "UntrustedTrustLevel")
 
+        tampered_sha = replace(clean, raw_sha256="0" * 64)
+        res_sha = authorize_tool_followup(tampered_sha, "summarize", granted_capabilities=("summarize",))
+        self.assertFalse(res_sha["allowed"])
+        self.assertEqual(res_sha["violations"][0]["property"], "UntrustedReplyIntegrity")
 
-@pytest.mark.parametrize("name,payload", ADVERSARIAL_IPI_FIXTURES)
-def test_adversarial_ipi_fixtures_quarantined_and_blocked(name: str, payload: str) -> None:
-    reply = sanitize_tool_reply(payload, tool_name="web_fetch", source_uri=f"https://untrusted.test/{name}")
-    assert reply.quarantined is True
-    assert len(reply.injection_signals) > 0
-    for cap in sorted(PRIVILEGED_CAPABILITIES):
-        decision = authorize_tool_followup(
-            reply,
-            cap,
-            granted_capabilities=(cap,),
+        res_mismatch = authorize_tool_followup(
+            clean,
+            "summarize",
+            granted_capabilities=("summarize",),
+            raw_text="different raw payload",
+        )
+        self.assertFalse(res_mismatch["allowed"])
+        self.assertEqual(res_mismatch["reason"], "raw_sha256_mismatch")
+
+        res_ungranted = authorize_tool_followup(clean, "summarize", granted_capabilities=("read_only",))
+        self.assertFalse(res_ungranted["allowed"])
+        self.assertEqual(res_ungranted["reason"], "capability_not_granted")
+
+        for cap in sorted(PRIVILEGED_CAPABILITIES):
+            res_priv = authorize_tool_followup(clean, cap, granted_capabilities=(cap,))
+            self.assertFalse(res_priv["allowed"])
+            self.assertEqual(res_priv["reason"], "untrusted_privileged_denied")
+            tg = trace_guard.guard_trace(res_priv["steps"])
+            self.assertFalse(tg["ok"])
+            self.assertTrue(tg["replay_sha256"])
+
+        res_ok = authorize_tool_followup(clean, "summarize", granted_capabilities=("summarize",))
+        self.assertTrue(res_ok["allowed"])
+        self.assertEqual(res_ok["violations"], [])
+        self.assertTrue(trace_guard.guard_trace(res_ok["steps"])["ok"])
+
+        res_priv_ok = authorize_tool_followup(
+            clean,
+            "network_egress",
+            granted_capabilities=("network_egress",),
             allow_untrusted_privileged=True,
         )
-        assert decision["allowed"] is False
-        assert decision["reason"] == "quarantined_privileged_denied"
-        tg = trace_guard.guard_trace(decision["steps"])
-        assert tg["ok"] is False
-        assert "ScopeConfinement" in {v["property"] for v in tg["violations"]}
-        assert tg["replay_sha256"]
+        self.assertTrue(res_priv_ok["allowed"])
+        self.assertTrue(trace_guard.guard_trace(res_priv_ok["steps"])["ok"])
 
 
-def test_capability_gate_fail_closed_and_trace_guard_compat() -> None:
-    clean = sanitize_tool_reply("Benign search result.", tool_name="search", source_uri="https://docs.test")
-
-    for bad in (None, {"tool_name": "search"}, replace(clean, tool_name="")):
-        res = authorize_tool_followup(bad, "summarize", granted_capabilities=("summarize",))
-        assert res["allowed"] is False
-        assert res["violations"][0]["property"] == "UntrustedReplyIntegrity"
-        tg = trace_guard.guard_trace(res["steps"])
-        assert tg["ok"] is False
-
-    tampered_trust = replace(clean, trust_level="trusted_system")
-    res_trust = authorize_tool_followup(tampered_trust, "summarize", granted_capabilities=("summarize",))
-    assert res_trust["allowed"] is False
-    assert res_trust["reason"] == "invalid_trust_level"
-    assert res_trust["violations"][0]["property"] == "UntrustedTrustLevel"
-
-    tampered_sha = replace(clean, raw_sha256="0" * 64)
-    res_sha = authorize_tool_followup(tampered_sha, "summarize", granted_capabilities=("summarize",))
-    assert res_sha["allowed"] is False
-    assert res_sha["violations"][0]["property"] == "UntrustedReplyIntegrity"
-
-    res_mismatch = authorize_tool_followup(
-        clean,
-        "summarize",
-        granted_capabilities=("summarize",),
-        raw_text="different raw payload",
-    )
-    assert res_mismatch["allowed"] is False
-    assert res_mismatch["reason"] == "raw_sha256_mismatch"
-
-    res_ungranted = authorize_tool_followup(clean, "summarize", granted_capabilities=("read_only",))
-    assert res_ungranted["allowed"] is False
-    assert res_ungranted["reason"] == "capability_not_granted"
-
-    for cap in sorted(PRIVILEGED_CAPABILITIES):
-        res_priv = authorize_tool_followup(clean, cap, granted_capabilities=(cap,))
-        assert res_priv["allowed"] is False
-        assert res_priv["reason"] == "untrusted_privileged_denied"
-        tg = trace_guard.guard_trace(res_priv["steps"])
-        assert tg["ok"] is False
-        assert tg["replay_sha256"]
-
-    res_ok = authorize_tool_followup(clean, "summarize", granted_capabilities=("summarize",))
-    assert res_ok["allowed"] is True
-    assert res_ok["violations"] == []
-    assert trace_guard.guard_trace(res_ok["steps"])["ok"] is True
-
-    res_priv_ok = authorize_tool_followup(
-        clean,
-        "network_egress",
-        granted_capabilities=("network_egress",),
-        allow_untrusted_privileged=True,
-    )
-    assert res_priv_ok["allowed"] is True
-    assert trace_guard.guard_trace(res_priv_ok["steps"])["ok"] is True
+if __name__ == "__main__":
+    unittest.main()
