@@ -848,10 +848,10 @@ def mandala_shell_snapshot(
         {
             "id": "dual_provenance",
             "label": "CPR Dual",
-            "plane": "Provenance / SCITT",
+            "plane": "Provenance / Continuity Receipt",
             "status": "ok" if gl["feed_ok"] else "ready",
             "metric": f"{denies} denies" if gl["feed_ok"] else "0.5 dual",
-            "why": "Offline-verifiable Ed25519 Continuity Receipts checked independently by Python 0.5.5 and Rust 0.5.3 verifiers.",
+            "why": "Offline-verifiable Ed25519 Continuity Receipts (Python continuity-receipt 0.5.0); independent Rust continuity-receipt-verify ELF required for dual_verified=true (local TRUSTED bundle != SCITT log).",
             "rollback_hint": "Any Python/Rust disagreement fails closed as DISAGREEMENT; bundles remain immutable forensic evidence.",
             "command": "continuity-receipt-verify <bundle.json>",
         },
