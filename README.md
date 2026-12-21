@@ -81,3 +81,9 @@ The repository's existing dual-license declaration is supplied by
 [MIT](LICENSE-MIT) and [Apache 2.0](LICENSE-APACHE), with provenance recorded in
 [LICENSE_PROVENANCE.md](LICENSE_PROVENANCE.md). Retained third-party notices and
 historical evidence keep their original attribution and scope.
+
+---
+
+## Links
+
+Docs & ecosystem: [whitemagic.dev/mandala](https://www.whitemagic.dev/mandala) · [`whitemagic`](https://github.com/lbailey94/whitemagic) · [`continuity-receipt`](https://github.com/lbailey94/continuity-receipt) · [`mandalaos-gate-lite`](https://github.com/lbailey94/mandalaos-gate-lite)
