@@ -654,13 +654,18 @@ class Lakshmi:
         wm_mcp: str | None = None,
         karma_max: float = 150.0,
         dharma_mcp: str | None = None,
+        karma_halflife: float = 3600.0,
     ) -> None:
         self.window = window
         self.budget_watts = budget_watts
         self.karma_debt_override = karma_debt
         self.wm_mcp = wm_mcp
         self.karma_max = karma_max
+        self.karma_halflife = max(0.0, float(karma_halflife))
         self.karma_baseline: float | None = None
+        self.karma_prev_total: float | None = None
+        self.karma_prev_ts: float | None = None
+        self.karma_decayed_debt: float = 0.0
         self.dharma_mcp = dharma_mcp
         self.dharma_prev: dict | None = None
         self.dharma_counts: dict | None = None
@@ -805,16 +810,50 @@ class Lakshmi:
             if total is None:
                 reason = report.get("_error", "unexpected karma.report payload") if isinstance(report, dict) else "unexpected payload"
                 return dim(COLD_START, "wm", f"karma.report unavailable ({reason}); stub 0.7")
+            total_val = max(0.0, float(total))
+            cap = max(1e-9, float(self.karma_max))
+            now = time.monotonic()
             if self.karma_baseline is None:
-                self.karma_baseline = float(total)
-            delta = float(total) - self.karma_baseline
-            self.karma_total = float(total)
+                self.karma_baseline = total_val
+            if self.karma_prev_total is None:
+                self.karma_prev_total = total_val
+                self.karma_prev_ts = now
+                self.karma_total = total_val
+                self.karma_delta = 0.0
+                if total_val < cap:
+                    self.karma_decayed_debt = total_val
+                    score = clamp(1.0 - self.karma_decayed_debt / cap)
+                    return dim(
+                        score,
+                        "wm",
+                        f"WM ledger total {total_val:.1f} (cap {cap:.0f}), session delta +0.0",
+                    )
+                self.karma_decayed_debt = 0.0
+                return dim(
+                    COLD_START,
+                    "wm",
+                    f"WM ledger baseline {total_val:.1f} (>= cap {cap:.0f}); tracking decayed delta (cold start 0.7)",
+                )
+
+            dt = max(0.0, now - (self.karma_prev_ts if self.karma_prev_ts is not None else now))
+            decay = 0.5 ** (dt / self.karma_halflife) if self.karma_halflife > 0.0 else 1.0
+            if total_val < self.karma_prev_total:
+                self.karma_baseline = total_val
+                step_delta = 0.0
+            else:
+                step_delta = total_val - self.karma_prev_total
+            self.karma_prev_total = total_val
+            self.karma_prev_ts = now
+            self.karma_decayed_debt = self.karma_decayed_debt * decay + step_delta
+
+            delta = total_val - self.karma_baseline
+            self.karma_total = total_val
             self.karma_delta = delta
-            score = clamp(1.0 - float(total) / self.karma_max)
+            score = clamp(1.0 - self.karma_decayed_debt / cap)
             return dim(
                 score,
                 "wm",
-                f"WM ledger total {float(total):.1f} (cap {self.karma_max:.0f}), session delta {delta:+.1f}",
+                f"WM ledger total {total_val:.1f} (decayed {self.karma_decayed_debt:.1f}/{cap:.0f}, session delta {delta:+.1f})",
             )
         return dim(
             COLD_START,
@@ -1188,7 +1227,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--karma-max",
         type=float,
         default=150.0,
-        help="total WM debt mapped to score 0 (WM accumulates; spec's <1.0 is per-entry)",
+        help="decayed WM debt mapped to score 0 (WM accumulates; spec's <1.0 is per-entry)",
+    )
+    ap.add_argument(
+        "--karma-halflife",
+        type=float,
+        default=3600.0,
+        help="half-life in seconds for decaying WM karma debt (0 disables decay)",
     )
     ap.add_argument("--json", action="store_true", help="emit JSON snapshots instead of bars")
     ap.add_argument(
@@ -1247,6 +1292,7 @@ def main(argv: list[str]) -> int:
         wm_mcp=None if args.no_wm else args.wm_mcp,
         karma_max=args.karma_max,
         dharma_mcp=args.dharma_mcp,
+        karma_halflife=args.karma_halflife,
     )
 
     stop = {"flag": False}

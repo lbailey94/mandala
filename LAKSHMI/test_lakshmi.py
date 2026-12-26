@@ -83,6 +83,81 @@ class TestKarmaDim(unittest.TestCase):
         self.assertEqual(result["score"], lakshmi.COLD_START)
         self.assertIn("connection refused", result["note"])
 
+    def test_saturated_historical_ledger_anchors_baseline_and_tracks_delta(self):
+        readings = iter([1039.2, 1039.2, 1069.2])
+        with (
+            mock.patch.object(lakshmi, "call_wm_tool", side_effect=lambda *a, **k: {"total_debt": next(readings)}),
+            mock.patch.object(lakshmi.time, "monotonic", side_effect=[100.0, 100.0, 100.0]),
+        ):
+            engine = self.make_engine(wm_mcp="http://127.0.0.1:18798", karma_max=150.0)
+            r1 = engine._karma()
+            r2 = engine._karma()
+            r3 = engine._karma()
+        self.assertEqual(r1["score"], lakshmi.COLD_START)
+        self.assertIn("baseline", r1["note"])
+        self.assertAlmostEqual(r2["score"], 1.0, places=3)
+        self.assertAlmostEqual(r3["score"], 0.8, places=3)
+        self.assertAlmostEqual(engine.karma_delta, 30.0, places=3)
+
+    def test_karma_debt_decays_over_halflife(self):
+        readings = iter([1000.0, 1120.0, 1120.0, 1120.0])
+        times = iter([0.0, 0.0, 3600.0, 7200.0])
+        with (
+            mock.patch.object(lakshmi, "call_wm_tool", side_effect=lambda *a, **k: {"total_debt": next(readings)}),
+            mock.patch.object(lakshmi.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            engine = self.make_engine(wm_mcp="http://127.0.0.1:18798", karma_max=150.0, karma_halflife=3600.0)
+            engine._karma()  # baseline 1000.0
+            burst = engine._karma()  # +120 -> 0.2
+            half1 = engine._karma()  # 60 -> 0.6
+            half2 = engine._karma()  # 30 -> 0.8
+        self.assertAlmostEqual(burst["score"], 0.2, places=3)
+        self.assertAlmostEqual(half1["score"], 0.6, places=3)
+        self.assertAlmostEqual(half2["score"], 0.8, places=3)
+
+    def test_karma_burst_saturates_to_zero_then_recovers(self):
+        readings = iter([500.0, 700.0, 700.0])
+        times = iter([0.0, 0.0, 7200.0])
+        with (
+            mock.patch.object(lakshmi, "call_wm_tool", side_effect=lambda *a, **k: {"total_debt": next(readings)}),
+            mock.patch.object(lakshmi.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            engine = self.make_engine(wm_mcp="http://127.0.0.1:18798", karma_max=150.0, karma_halflife=3600.0)
+            engine._karma()
+            saturated = engine._karma()
+            recovered = engine._karma()
+        self.assertEqual(saturated["score"], 0.0)
+        self.assertAlmostEqual(recovered["score"], 1.0 - 50.0 / 150.0, places=3)
+
+    def test_karma_ledger_reset_reanchors_cleanly(self):
+        readings = iter([1039.2, 10.0, 25.0])
+        times = iter([0.0, 60.0, 60.0])
+        with (
+            mock.patch.object(lakshmi, "call_wm_tool", side_effect=lambda *a, **k: {"total_debt": next(readings)}),
+            mock.patch.object(lakshmi.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            engine = self.make_engine(wm_mcp="http://127.0.0.1:18798", karma_max=150.0)
+            engine._karma()
+            after_reset = engine._karma()
+            after_inc = engine._karma()
+        self.assertAlmostEqual(after_reset["score"], 1.0, places=3)
+        self.assertAlmostEqual(after_inc["score"], 0.9, places=3)
+        self.assertAlmostEqual(engine.karma_delta, 15.0, places=3)
+
+    def test_karma_halflife_zero_disables_decay(self):
+        readings = iter([500.0, 560.0, 560.0])
+        times = iter([0.0, 0.0, 86400.0])
+        with (
+            mock.patch.object(lakshmi, "call_wm_tool", side_effect=lambda *a, **k: {"total_debt": next(readings)}),
+            mock.patch.object(lakshmi.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            engine = self.make_engine(wm_mcp="http://127.0.0.1:18798", karma_max=150.0, karma_halflife=0.0)
+            engine._karma()
+            r2 = engine._karma()
+            r3 = engine._karma()
+        self.assertAlmostEqual(r2["score"], 0.6, places=3)
+        self.assertAlmostEqual(r3["score"], 0.6, places=3)
+
 
 class TestDharmaDim(unittest.TestCase):
     def make_engine(self, **kwargs):
