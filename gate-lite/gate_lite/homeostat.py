@@ -8,9 +8,12 @@ and CLI automation honor machine homeostasis without any GUI.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
+import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +249,10 @@ def evaluate_homeostat(
     resp = dims.get("responsiveness")
     stab = dims.get("stability")
     energy = dims.get("energy")
+    energy_entry = raw_dims.get("energy")
+    # RAPL unreadable / battery idle emits source="energy" with score=0.5
+    # (neutral unavailable proxy), which must not force conserve mode.
+    energy_available = not (isinstance(energy_entry, dict) and energy_entry.get("source") == "energy")
 
     if stale or not isinstance(harmony, (int, float)):
         regime = "unknown"
@@ -270,7 +277,7 @@ def evaluate_homeostat(
     elif (
         harmony < 0.70
         or (isinstance(resp, (int, float)) and resp < 0.40)
-        or (isinstance(energy, (int, float)) and energy < 0.60)
+        or (energy_available and isinstance(energy, (int, float)) and energy < 0.60)
     ):
         regime = "conserve"
         reason = f"conserve regime (harmony={harmony:.3f}, resp={resp}, energy={energy}); favoring low-energy Landlock tier"
@@ -307,4 +314,119 @@ def evaluate_homeostat(
         "dims": dims,
         "budget": budget,
         "reason": reason,
+    }
+
+
+def read_agent_sheets_regime(lakshmi_dir: str | Path | None = None) -> dict[str, Any]:
+    """Read current `host_regime` and AP multipliers from `agent_sheets.db` read-only."""
+    base = Path(lakshmi_dir).expanduser() if lakshmi_dir is not None else DEFAULT_LAKSHMI_DIR
+    db_path = base / "agent_sheets.db"
+    if not db_path.is_file():
+        return {"ok": False, "db_path": str(db_path), "reason": "agent_sheets_db_absent", "agents": []}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        try:
+            rows = con.execute(
+                "SELECT agent_id, posture, host_regime, ap_base_max, ap_lakshmi_multiplier, "
+                "ap_posture_modifier, ap_effective_max, updated_at FROM agent_sheets ORDER BY agent_id ASC"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return {"ok": False, "db_path": str(db_path), "reason": f"sqlite_error: {exc}", "agents": []}
+    return {
+        "ok": True,
+        "db_path": str(db_path),
+        "agents": [dict(r) for r in rows],
+    }
+
+
+def sync_agent_sheets_regime(
+    lakshmi_dir: str | Path | None = None,
+    *,
+    homeostat: dict[str, Any] | None = None,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Sync stale `host_regime` / `ap_lakshmi_multiplier` / `ap_effective_max` in `agent_sheets.db`."""
+    base = Path(lakshmi_dir).expanduser() if lakshmi_dir is not None else DEFAULT_LAKSHMI_DIR
+    db_path = base / "agent_sheets.db"
+    hs = homeostat if homeostat is not None else evaluate_homeostat(base, now=now)
+    regime = str(hs.get("regime") or "unknown")
+    mult = float((hs.get("budget") or {}).get("ap_multiplier") or AP_MULTIPLIERS.get(regime, AP_MULTIPLIERS["unknown"]))
+
+    if not db_path.is_file():
+        return {
+            "synced": False,
+            "dry_run": dry_run,
+            "db_path": str(db_path),
+            "regime": regime,
+            "ap_multiplier": mult,
+            "total_rows": 0,
+            "updated_rows": 0,
+            "agents": [],
+            "reason": "agent_sheets_db_absent",
+        }
+
+    try:
+        con = sqlite3.connect(str(db_path), timeout=2.0)
+        con.row_factory = sqlite3.Row
+        try:
+            rows = con.execute(
+                "SELECT agent_id, host_regime, ap_base_max, ap_lakshmi_multiplier, "
+                "ap_posture_modifier, ap_effective_max FROM agent_sheets ORDER BY agent_id ASC"
+            ).fetchall()
+            changes: list[dict[str, Any]] = []
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for r in rows:
+                base_max = int(r["ap_base_max"])
+                post_mod = float(r["ap_posture_modifier"])
+                new_eff = int(math.floor(base_max * mult * post_mod))
+                if (
+                    r["host_regime"] != regime
+                    or abs(float(r["ap_lakshmi_multiplier"]) - mult) > 1e-9
+                    or int(r["ap_effective_max"]) != new_eff
+                ):
+                    changes.append(
+                        {
+                            "agent_id": r["agent_id"],
+                            "prev_regime": r["host_regime"],
+                            "new_regime": regime,
+                            "prev_effective_max": int(r["ap_effective_max"]),
+                            "new_effective_max": new_eff,
+                        }
+                    )
+                    if not dry_run:
+                        con.execute(
+                            "UPDATE agent_sheets SET host_regime=?, ap_lakshmi_multiplier=?, "
+                            "ap_effective_max=?, updated_at=? WHERE agent_id=?",
+                            (regime, mult, new_eff, now_iso, r["agent_id"]),
+                        )
+            if changes and not dry_run:
+                con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return {
+            "synced": False,
+            "dry_run": dry_run,
+            "db_path": str(db_path),
+            "regime": regime,
+            "ap_multiplier": mult,
+            "total_rows": 0,
+            "updated_rows": 0,
+            "agents": [],
+            "reason": f"sqlite_error: {exc}",
+        }
+
+    return {
+        "synced": True,
+        "dry_run": dry_run,
+        "db_path": str(db_path),
+        "regime": regime,
+        "ap_multiplier": mult,
+        "total_rows": len(rows),
+        "updated_rows": len(changes),
+        "agents": changes,
     }

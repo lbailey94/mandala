@@ -207,6 +207,133 @@ class TestLakshmiHomeostat(unittest.TestCase):
                 ex = json.loads(out)
                 self.assertEqual(ex["homeostat"]["regime"], "critical")
 
+    def test_unavailable_energy_proxy_does_not_force_conserve(self):
+        now = 5000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            lak = Path(tmp)
+            (lak / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "written_at": now - 2.0,
+                        "snapshot": {
+                            "harmony_score": 0.78,
+                            "dims": {
+                                "responsiveness": {"score": 0.90, "source": "psi"},
+                                "stability": {"score": 0.95, "source": "psi+proc"},
+                                "energy": {"score": 0.5, "source": "energy"},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hs_unavail = evaluate_homeostat(lak, now=now)
+            self.assertEqual(hs_unavail["regime"], "optimal")
+            self.assertEqual(hs_unavail["budget"]["ap_multiplier"], 1.0)
+
+            (lak / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "written_at": now - 2.0,
+                        "snapshot": {
+                            "harmony_score": 0.78,
+                            "dims": {
+                                "responsiveness": {"score": 0.90, "source": "psi"},
+                                "stability": {"score": 0.95, "source": "psi+proc"},
+                                "energy": {"score": 0.5, "source": "rapl"},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hs_real = evaluate_homeostat(lak, now=now)
+            self.assertEqual(hs_real["regime"], "conserve")
+            self.assertEqual(hs_real["budget"]["ap_multiplier"], 0.6)
+
+    def test_read_and_sync_agent_sheets_regime(self):
+        import sqlite3
+        from gate_lite.homeostat import read_agent_sheets_regime, sync_agent_sheets_regime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lak = Path(tmp)
+            # Missing DB fails soft
+            missing = sync_agent_sheets_regime(lak)
+            self.assertFalse(missing["synced"])
+            self.assertEqual(missing["reason"], "agent_sheets_db_absent")
+            self.assertFalse(read_agent_sheets_regime(lak)["ok"])
+
+            (lak / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "written_at": time.time(),
+                        "snapshot": {
+                            "harmony_score": 0.79,
+                            "dims": {
+                                "responsiveness": {"score": 0.88, "source": "psi"},
+                                "stability": {"score": 0.94, "source": "psi+proc"},
+                                "energy": {"score": 0.5, "source": "energy"},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            db = lak / "agent_sheets.db"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                """
+                CREATE TABLE agent_sheets (
+                    agent_id TEXT PRIMARY KEY,
+                    posture TEXT NOT NULL,
+                    host_regime TEXT NOT NULL,
+                    ap_base_max INTEGER NOT NULL,
+                    ap_lakshmi_multiplier REAL NOT NULL,
+                    ap_posture_modifier REAL NOT NULL,
+                    ap_effective_max INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            con.execute(
+                "INSERT INTO agent_sheets VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("hydrogen-builder", "on_clock", "conserve", 24, 0.6, 1.0, 14, "2026-12-26T22:40:00+00:00"),
+            )
+            con.execute(
+                "INSERT INTO agent_sheets VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("off-clock-scout", "off_clock", "conserve", 20, 0.6, 1.25, 15, "2026-12-26T22:40:00+00:00"),
+            )
+            con.commit()
+            con.close()
+
+            dry = sync_agent_sheets_regime(lak, dry_run=True)
+            self.assertTrue(dry["synced"])
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["regime"], "optimal")
+            self.assertEqual(dry["updated_rows"], 2)
+            # Dry run must not mutate DB
+            before = {a["agent_id"]: a for a in read_agent_sheets_regime(lak)["agents"]}
+            self.assertEqual(before["hydrogen-builder"]["host_regime"], "conserve")
+            self.assertEqual(before["hydrogen-builder"]["ap_effective_max"], 14)
+
+            rc, out, _ = _run_ctl(["homeostat", "--lakshmi-dir", str(lak), "--sync-sheets"])
+            self.assertEqual(rc, 0)
+            res = json.loads(out)
+            self.assertEqual(res["regime"], "optimal")
+            self.assertEqual(res["agent_sheets_sync"]["updated_rows"], 2)
+
+            after = {a["agent_id"]: a for a in read_agent_sheets_regime(lak)["agents"]}
+            self.assertEqual(after["hydrogen-builder"]["host_regime"], "optimal")
+            self.assertEqual(after["hydrogen-builder"]["ap_lakshmi_multiplier"], 1.0)
+            self.assertEqual(after["hydrogen-builder"]["ap_effective_max"], 24)
+            self.assertEqual(after["off-clock-scout"]["host_regime"], "optimal")
+            self.assertEqual(after["off-clock-scout"]["ap_effective_max"], 25)
+
+            # Second sync is a clean no-op
+            second = sync_agent_sheets_regime(lak)
+            self.assertTrue(second["synced"])
+            self.assertEqual(second["updated_rows"], 0)
+
 
 class TestCliCommandAndControlPlane(unittest.TestCase):
     def test_gate_check_homeostat_sangha_delegate_and_verify_dual_cli(self):

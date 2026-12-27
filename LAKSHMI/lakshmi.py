@@ -689,10 +689,23 @@ class Lakshmi:
             return 0.0
         return self.samples[-1].t - self.samples[0].t
 
-    def _fairness(self, active: dict[int, float], note_extra: str) -> dict:
+    def _fairness(self, active: dict[int, float], note_extra: str, dt: float = 0.0) -> dict:
         if len(active) < 5:
             return dim(COLD_START, "proc", f"cold start: only {len(active)} active procs in window")
-        score = clamp(1.0 - gini(list(active.values())))
+        values = list(active.values())
+        total = sum(values)
+        # Filter sub-noise-floor wakeup ticks so 1-tick background daemons over
+        # long windows do not skew 1-Gini toward ~0.10 under balanced load.
+        noise_floor = max(2.0, 0.5 * max(0.0, dt), total * 0.002)
+        filtered = [v for v in values if v >= noise_floor]
+        if len(filtered) >= 5:
+            score = clamp(1.0 - gini(filtered))
+            return dim(
+                score,
+                "proc",
+                f"1-Gini over {len(filtered)}/{len(active)} active procs (>={noise_floor:.0f} ticks){note_extra}",
+            )
+        score = clamp(1.0 - gini(values))
         return dim(score, "proc", f"1-Gini over {len(active)} active procs{note_extra}")
 
     def _responsiveness(self, sample: Sample) -> dict:
@@ -838,13 +851,19 @@ class Lakshmi:
             dt = max(0.0, now - (self.karma_prev_ts if self.karma_prev_ts is not None else now))
             decay = 0.5 ** (dt / self.karma_halflife) if self.karma_halflife > 0.0 else 1.0
             if total_val < self.karma_prev_total:
-                self.karma_baseline = total_val
-                step_delta = 0.0
+                repaid = self.karma_prev_total - total_val
+                if total_val < self.karma_prev_total * 0.5 or (total_val == 0.0 and self.karma_prev_total > 10.0):
+                    # Genuine ledger reset: re-anchor baseline and clear session decayed debt.
+                    self.karma_baseline = total_val
+                    self.karma_decayed_debt = 0.0
+                else:
+                    # Normal Sattvic repayment: keep baseline anchored and credit repayment.
+                    self.karma_decayed_debt = max(0.0, self.karma_decayed_debt * decay - repaid)
             else:
                 step_delta = total_val - self.karma_prev_total
+                self.karma_decayed_debt = self.karma_decayed_debt * decay + step_delta
             self.karma_prev_total = total_val
             self.karma_prev_ts = now
-            self.karma_decayed_debt = self.karma_decayed_debt * decay + step_delta
 
             delta = total_val - self.karma_baseline
             self.karma_total = total_val
@@ -878,7 +897,7 @@ class Lakshmi:
 
         note = "" if self.window >= 300 else f" (window {dt:.0f}s < 300s target)"
         dims = {
-            "fairness": self._fairness(active, note),
+            "fairness": self._fairness(active, note, dt=dt),
             "responsiveness": self._responsiveness(sample),
             "throughput": self._throughput(sample),
             "stability": self._stability(sample),
@@ -887,7 +906,15 @@ class Lakshmi:
             "karma_debt": self._karma(),
         }
 
-        composite = sum(WEIGHTS[k] * dims[k]["score"] for k in WEIGHTS)
+        # Renormalize weights when energy is an unavailable proxy (source="energy")
+        # so unreadable root-only RAPL does not impose a -0.05 permanent drag.
+        available_weights = {
+            k: w
+            for k, w in WEIGHTS.items()
+            if not (k == "energy" and dims[k]["source"] == "energy")
+        }
+        total_weight = sum(available_weights.values()) or 1.0
+        composite = sum(w * dims[k]["score"] for k, w in available_weights.items()) / total_weight
         guna = self._guna_tags(active, sample)
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),

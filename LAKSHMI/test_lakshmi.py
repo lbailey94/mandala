@@ -158,6 +158,124 @@ class TestKarmaDim(unittest.TestCase):
         self.assertAlmostEqual(r2["score"], 0.6, places=3)
         self.assertAlmostEqual(r3["score"], 0.6, places=3)
 
+    def test_sattvic_repayment_keeps_baseline_and_reduces_decayed_debt(self):
+        readings = iter([1067.8, 1067.795, 1067.805, 1067.800, 1097.8, 1082.8])
+        times = iter([0.0, 60.0, 120.0, 180.0, 180.0, 180.0])
+        with (
+            mock.patch.object(lakshmi, "call_wm_tool", side_effect=lambda *a, **k: {"total_debt": next(readings)}),
+            mock.patch.object(lakshmi.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            engine = self.make_engine(wm_mcp="http://127.0.0.1:18798", karma_max=150.0, karma_halflife=3600.0)
+            engine._karma()  # baseline 1067.8
+            dip = engine._karma()  # -0.005 Sattvic dip: baseline stays 1067.8
+            self.assertAlmostEqual(engine.karma_baseline, 1067.8, places=4)
+            self.assertAlmostEqual(engine.karma_decayed_debt, 0.0, places=4)
+            self.assertAlmostEqual(engine.karma_delta, -0.005, places=4)
+            self.assertAlmostEqual(dip["score"], 1.0, places=3)
+
+            engine._karma()  # +0.010 debt
+            repay = engine._karma()  # -0.005 dip credits repayment
+            self.assertAlmostEqual(engine.karma_baseline, 1067.8, places=4)
+            self.assertAlmostEqual(engine.karma_delta, 0.0, places=4)
+            self.assertGreater(repay["score"], 0.999)
+
+            burst = engine._karma()  # +30.0 debt -> decayed ~30.005 -> score ~0.8
+            self.assertAlmostEqual(burst["score"], 0.8, places=3)
+            after_repay = engine._karma()  # -15.0 repayment (<50% drop) -> decayed ~15.005 -> score ~0.9
+            self.assertAlmostEqual(engine.karma_baseline, 1067.8, places=4)
+            self.assertAlmostEqual(after_repay["score"], 0.9, places=3)
+            self.assertAlmostEqual(engine.karma_delta, 15.0, places=3)
+
+    def test_karma_zero_from_above_ten_reanchors_as_reset(self):
+        readings = iter([50.0, 0.0, 15.0])
+        times = iter([0.0, 10.0, 10.0])
+        with (
+            mock.patch.object(lakshmi, "call_wm_tool", side_effect=lambda *a, **k: {"total_debt": next(readings)}),
+            mock.patch.object(lakshmi.time, "monotonic", side_effect=lambda: next(times)),
+        ):
+            engine = self.make_engine(wm_mcp="http://127.0.0.1:18798", karma_max=150.0)
+            engine._karma()
+            after_zero = engine._karma()
+            after_inc = engine._karma()
+        self.assertAlmostEqual(after_zero["score"], 1.0, places=3)
+        self.assertAlmostEqual(engine.karma_baseline, 0.0, places=4)
+        self.assertAlmostEqual(after_inc["score"], 0.9, places=3)
+        self.assertAlmostEqual(engine.karma_delta, 15.0, places=3)
+
+
+class TestFairnessAndEnergyCalibration(unittest.TestCase):
+    def make_engine(self, **kwargs):
+        defaults = dict(window=60.0, budget_watts=15.0, karma_debt=1.0)
+        defaults.update(kwargs)
+        return lakshmi.Lakshmi(**defaults)
+
+    def test_fairness_filters_sub_noise_floor_wakeup_ticks(self):
+        engine = self.make_engine()
+        active = {i: 200.0 for i in range(1, 6)}  # 5 balanced active procs
+        for pid in range(100, 195):
+            active[pid] = 1.0  # 95 idle 1-tick daemons
+        res = engine._fairness(active, "", dt=60.0)
+        self.assertAlmostEqual(res["score"], 1.0, places=3)
+        self.assertIn("5/100 active procs", res["note"])
+
+    def test_fairness_falls_back_when_fewer_than_five_above_floor(self):
+        engine = self.make_engine()
+        # Single CPU hog + 50 1-tick procs must still report low fairness (no false 1.0/cold_start)
+        active = {1: 5000.0}
+        for pid in range(10, 60):
+            active[pid] = 1.0
+        hog_res = engine._fairness(active, "", dt=10.0)
+        self.assertLess(hog_res["score"], 0.1)
+        # Small uniform ticks still evaluate fairly
+        uniform = {i: 1.0 for i in range(1, 6)}
+        self.assertAlmostEqual(engine._fairness(uniform, "", dt=0.0)["score"], 1.0, places=3)
+
+    def test_vector_renormalizes_unavailable_energy_proxy(self):
+        engine = self.make_engine(wm_mcp=None, dharma_mcp=None, karma_debt=1.0)
+        s1 = lakshmi.Sample.__new__(lakshmi.Sample)
+        s1.t = 100.0
+        s1.procs = {i: (f"p{i}", 0, "S") for i in range(1, 6)}
+        s1.ctxt = 1000
+        s1.created = 10
+        s1.energy_uj = None
+        s1.max_range = None
+        s1.path = None
+        s1.battery_path = None
+        s1.battery_watts = None
+        s1.psi = {"cpu": {"some": {"avg10": 0.0}}, "io": None, "memory": {"full": {"avg10": 0.0}}}
+        engine.add(s1)
+
+        s2 = lakshmi.Sample.__new__(lakshmi.Sample)
+        s2.t = 160.0
+        s2.procs = {i: (f"p{i}", 100, "R") for i in range(1, 6)}
+        s2.ctxt = 2000
+        s2.created = 10
+        s2.energy_uj = None
+        s2.max_range = None
+        s2.path = None
+        s2.battery_path = None
+        s2.battery_watts = None
+        s2.psi = {"cpu": {"some": {"avg10": 0.0}}, "io": None, "memory": {"full": {"avg10": 0.0}}}
+        engine.add(s2)
+
+        with (
+            mock.patch.object(engine, "_throughput", return_value=lakshmi.dim(1.0, "proc", "ok")),
+            mock.patch.object(engine, "_dharma", return_value=lakshmi.dim(1.0, "wm", "ok")),
+        ):
+            snap = engine.vector(s2)
+        self.assertEqual(snap["dims"]["energy"]["score"], lakshmi.NEUTRAL_UNAVAILABLE)
+        self.assertEqual(snap["dims"]["energy"]["source"], "energy")
+        self.assertAlmostEqual(snap["harmony_score"], 1.0, places=3)
+
+        # Real RAPL reading at 0.5 still carries its 0.10 weight (0.95 composite)
+        with (
+            mock.patch.object(engine, "_throughput", return_value=lakshmi.dim(1.0, "proc", "ok")),
+            mock.patch.object(engine, "_dharma", return_value=lakshmi.dim(1.0, "wm", "ok")),
+            mock.patch.object(engine, "_energy", return_value=lakshmi.dim(0.5, "rapl", "22.5W")),
+        ):
+            snap_real = engine.vector(s2)
+        self.assertAlmostEqual(snap_real["harmony_score"], 0.95, places=3)
+
 
 class TestDharmaDim(unittest.TestCase):
     def make_engine(self, **kwargs):

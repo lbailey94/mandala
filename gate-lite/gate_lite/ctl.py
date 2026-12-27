@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gate_lite.errors import PreflightError  # noqa: E402
-from gate_lite.homeostat import evaluate_homeostat, select_homeostatic_route  # noqa: E402
+from gate_lite.homeostat import evaluate_homeostat, select_homeostatic_route, sync_agent_sheets_regime  # noqa: E402
 from gate_lite.pre_command import PolicyError, evaluate_pre_command  # noqa: E402
 from gate_lite.sangha_bridge import (  # noqa: E402
     DEFAULT_SANGHA_URL,
@@ -227,6 +227,7 @@ def main(argv=None) -> int:
     homeostat_cmd.add_argument("--resolve-runner", action="store_true", help="resolve concrete executable path for recommended tier")
     homeostat_cmd.add_argument("--prefer-kvm", action="store_true", help="prefer firecracker-snap-v1 when optimal and KVM ready")
     homeostat_cmd.add_argument("--require-kvm", action="store_true", help="require firecracker-snap-v1 fail-closed (exit 5 if KVM unavailable)")
+    homeostat_cmd.add_argument("--sync-sheets", action="store_true", help="sync agent_sheets.db host_regime and AP multipliers to evaluated homeostat")
 
     shell_cmd = sub.add_parser("shell", help="Emit unified mandala.shell.v1 CLI estate snapshot (zero GUI)")
     shell_cmd.add_argument("--lakshmi-dir", default=None)
@@ -350,6 +351,8 @@ def main(argv=None) -> int:
     # Stateless / read-only C2 commands run without requiring an Orchestrator state dir
     if args.cmd == "homeostat":
         out = evaluate_homeostat(args.lakshmi_dir)
+        if args.sync_sheets:
+            out["agent_sheets_sync"] = sync_agent_sheets_regime(args.lakshmi_dir, homeostat=out)
         if args.resolve_runner or args.require_kvm:
             out["route"] = select_homeostatic_route(
                 out,
