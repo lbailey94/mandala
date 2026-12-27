@@ -33,6 +33,7 @@ import argparse
 import json
 import math
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -906,6 +907,153 @@ def mandala_shell_snapshot(
     }
 
 
+def _ro_sqlite_connect(db_path: str) -> sqlite3.Connection | None:
+    if not os.path.isfile(db_path):
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        con.row_factory = sqlite3.Row
+        return con
+    except sqlite3.Error:
+        return None
+
+
+def _safe_json_loads(raw: object, default: object) -> object:
+    if not isinstance(raw, str) or not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
+
+
+def xp_agents_snapshot(state_dir: str) -> dict:
+    """Read-only projection of lakshmi-agent-sheet/1.1 rows from agent_sheets.db."""
+    db_path = os.path.join(state_dir, "agent_sheets.db")
+    con = _ro_sqlite_connect(db_path)
+    if con is None:
+        return {"schema": "lakshmi.agents.v1", "feed_ok": False, "count": 0, "agents": []}
+    try:
+        rows = con.execute("SELECT * FROM agent_sheets ORDER BY xp_total DESC, agent_id ASC").fetchall()
+        agents = []
+        for r in rows:
+            agents.append(
+                {
+                    "schema": r["schema_version"],
+                    "agent_id": r["agent_id"],
+                    "peer_tier": r["peer_tier"],
+                    "level": int(r["level"]),
+                    "xp_total": int(r["xp_total"]),
+                    "xp_next_level": int(r["xp_next_level"]),
+                    "sphere_tier": int(r["sphere_tier"]),
+                    "unlocked_nodes": _safe_json_loads(r["unlocked_nodes_json"], []),
+                    "equipped_ap_nodes": _safe_json_loads(r["equipped_ap_nodes_json"], []),
+                    "posture": r["posture"],
+                    "ap": {
+                        "base_max": int(r["ap_base_max"]),
+                        "lakshmi_multiplier": float(r["ap_lakshmi_multiplier"]),
+                        "posture_modifier": float(r["ap_posture_modifier"]),
+                        "effective_max": int(r["ap_effective_max"]),
+                        "used_session": int(r["ap_used_session"]),
+                        "host_regime": r["host_regime"],
+                    },
+                    "stats": _safe_json_loads(r["stats_json"], {}),
+                    "alignment": _safe_json_loads(r["alignment_json"], {}),
+                    "streak": _safe_json_loads(r["streak_json"], {}),
+                    "key_spheres_held": _safe_json_loads(r["key_spheres_json"], []),
+                    "last_cpr_sha256": r["last_cpr_sha256"],
+                    "last_demotion": _safe_json_loads(r["last_demotion_json"], None),
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return {"schema": "lakshmi.agents.v1", "feed_ok": True, "count": len(agents), "agents": agents}
+    except sqlite3.Error as exc:
+        return {"schema": "lakshmi.agents.v1", "feed_ok": False, "error": str(exc), "count": 0, "agents": []}
+    finally:
+        con.close()
+
+
+def xp_sphere_grid_snapshot(state_dir: str) -> dict:
+    """Read-only projection of sphere_grid_v1.json topology."""
+    grid_path = os.path.join(state_dir, "sphere_grid_v1.json")
+    try:
+        with open(grid_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("sphere_grid_v1.json root is not an object")
+        data["feed_ok"] = True
+        return data
+    except (OSError, ValueError) as exc:
+        return {
+            "schema": "lakshmi-sphere-grid/1.0",
+            "feed_ok": False,
+            "error": str(exc),
+            "tiers": [],
+            "constellations": [],
+            "nodes": [],
+        }
+
+
+def xp_novelty_queue_snapshot(state_dir: str, limit: int = 50, lane: str | None = None) -> dict:
+    """Read-only projection of shadow observations and pattern priors from pattern_ledger.db."""
+    db_path = os.path.join(state_dir, "pattern_ledger.db")
+    con = _ro_sqlite_connect(db_path)
+    if con is None:
+        return {"schema": "lakshmi.novelty_queue.v1", "feed_ok": False, "count": 0, "pattern_count": 0, "items": []}
+    try:
+        pat_count = int(con.execute("SELECT COUNT(*) FROM patterns").fetchone()[0])
+        if lane in ("green", "amber", "red"):
+            rows = con.execute(
+                "SELECT * FROM shadow_observations WHERE lane = ? ORDER BY id DESC LIMIT ?",
+                (lane, limit),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT * FROM shadow_observations ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        items = [dict(r) for r in rows]
+        return {
+            "schema": "lakshmi.novelty_queue.v1",
+            "feed_ok": True,
+            "count": len(items),
+            "pattern_count": pat_count,
+            "items": items,
+        }
+    except sqlite3.Error as exc:
+        return {
+            "schema": "lakshmi.novelty_queue.v1",
+            "feed_ok": False,
+            "error": str(exc),
+            "count": 0,
+            "pattern_count": 0,
+            "items": [],
+        }
+    finally:
+        con.close()
+
+
+def xp_key_spheres_snapshot(state_dir: str) -> dict:
+    """Read-only projection of active/minted Key Spheres (MandalaPass) from agent_sheets.db."""
+    db_path = os.path.join(state_dir, "agent_sheets.db")
+    con = _ro_sqlite_connect(db_path)
+    if con is None:
+        return {"schema": "lakshmi.key_spheres.v1", "feed_ok": False, "count": 0, "key_spheres": []}
+    try:
+        rows = con.execute("SELECT * FROM key_spheres ORDER BY created_at DESC").fetchall()
+        spheres = []
+        for r in rows:
+            d = dict(r)
+            d["allowed_operations"] = _safe_json_loads(d.pop("allowed_operations_json", "[]"), [])
+            d["net_allowlist"] = _safe_json_loads(d.pop("net_allowlist_json", "[]"), [])
+            spheres.append(d)
+        return {"schema": "lakshmi.key_spheres.v1", "feed_ok": True, "count": len(spheres), "key_spheres": spheres}
+    except sqlite3.Error as exc:
+        return {"schema": "lakshmi.key_spheres.v1", "feed_ok": False, "error": str(exc), "count": 0, "key_spheres": []}
+    finally:
+        con.close()
+
+
 def build_api(
     state_dir: str,
     wm: str,
@@ -1072,6 +1220,20 @@ def build_api(
                         board_dir=board_dir,
                     )
                 )
+                return
+            if parsed.path == "/api/agents":
+                self._json(xp_agents_snapshot(state_dir))
+                return
+            if parsed.path == "/api/sphere-grid":
+                self._json(xp_sphere_grid_snapshot(state_dir))
+                return
+            if parsed.path == "/api/novelty-queue":
+                limit = int(query.get("limit", ["50"])[0])
+                lane = query.get("lane", [None])[0]
+                self._json(xp_novelty_queue_snapshot(state_dir, limit=limit, lane=lane))
+                return
+            if parsed.path == "/api/key-spheres":
+                self._json(xp_key_spheres_snapshot(state_dir))
                 return
             if parsed.path == "/api/healthz":
                 self._json({"server": "ok", "wm": wm_alive(wm)})

@@ -44,6 +44,7 @@ class TestLakshmiHomeostat(unittest.TestCase):
             miss = evaluate_homeostat(base, now=now)
             self.assertEqual(miss["regime"], "unknown")
             self.assertFalse(miss["feed_ok"])
+            self.assertEqual(miss["budget"]["ap_multiplier"], 0.5)
 
             def write_snap(harmony: float, resp: float, stab: float, energy: float):
                 (base / "latest.json").write_text(
@@ -68,23 +69,33 @@ class TestLakshmiHomeostat(unittest.TestCase):
             self.assertEqual(opt["regime"], "optimal")
             self.assertEqual(opt["budget"]["recommended_concurrency"], 4)
             self.assertFalse(opt["budget"]["shed_load"])
+            self.assertEqual(opt["budget"]["ap_multiplier"], 1.0)
 
             write_snap(0.55, 0.80, 0.90, 0.30)
             cons = evaluate_homeostat(base, now=now)
             self.assertEqual(cons["regime"], "conserve")
             self.assertEqual(cons["budget"]["recommended_runner"], "landlock-wm-direct-v1")
             self.assertEqual(cons["budget"]["kekkai_mode"], "deterministic_only")
+            self.assertEqual(cons["budget"]["ap_multiplier"], 0.6)
 
             write_snap(0.35, 0.20, 0.50, 0.15)
             with patch.dict(os.environ, {"WM_ACTUATION": "1"}):
                 crit = evaluate_homeostat(base, now=now)
                 self.assertEqual(crit["regime"], "critical")
                 self.assertTrue(crit["budget"]["shed_load"])
+                self.assertEqual(crit["budget"]["ap_multiplier"], 0.3)
             with patch.dict(os.environ, {"WM_ACTUATION": "0"}):
                 disarmed = evaluate_homeostat(base, now=now)
                 self.assertEqual(disarmed["regime"], "critical")
                 self.assertFalse(disarmed["wm_actuation_armed"])
                 self.assertFalse(disarmed["budget"]["shed_load"])
+                self.assertEqual(disarmed["budget"]["ap_multiplier"], 0.3)
+
+            # Stale mirror -> unknown -> ap_multiplier 0.5
+            stale_snap = evaluate_homeostat(base, now=now + 500.0)
+            self.assertEqual(stale_snap["regime"], "unknown")
+            self.assertTrue(stale_snap["stale"])
+            self.assertEqual(stale_snap["budget"]["ap_multiplier"], 0.5)
 
     def test_homeostatic_auto_routing_and_kekkai_auto_across_regimes(self):
         from gate_lite.homeostat import select_homeostatic_route

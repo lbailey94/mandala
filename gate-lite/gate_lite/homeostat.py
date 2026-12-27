@@ -17,6 +17,12 @@ from typing import Any
 HOMEOSTAT_SCHEMA = "mandala.homeostat.v1"
 DEFAULT_LAKSHMI_DIR = Path(os.environ.get("MANDALA_LAKSHMI_DIR", str(Path.home() / ".local" / "share" / "lakshmi")))
 LIVE_STALE_SECONDS = 90.0
+AP_MULTIPLIERS: dict[str, float] = {
+    "optimal": 1.0,
+    "conserve": 0.6,
+    "critical": 0.3,
+    "unknown": 0.5,
+}
 
 RUNNER_REL_MAP: dict[str, str] = {
     "bwrap-landlock-v1": "runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock",
@@ -197,6 +203,7 @@ def evaluate_homeostat(
                 "allow_background_burst": True,
                 "kekkai_mode": "advisory",
                 "shed_load": False,
+                "ap_multiplier": AP_MULTIPLIERS["unknown"],
             },
             "reason": "Lakshmi mirror absent; using safe neutral defaults",
         }
@@ -219,6 +226,7 @@ def evaluate_homeostat(
                 "allow_background_burst": True,
                 "kekkai_mode": "advisory",
                 "shed_load": False,
+                "ap_multiplier": AP_MULTIPLIERS["unknown"],
             },
             "reason": f"Lakshmi mirror unreadable: {exc}",
         }
@@ -286,6 +294,7 @@ def evaluate_homeostat(
 
     if not armed:
         budget["shed_load"] = False
+    budget["ap_multiplier"] = AP_MULTIPLIERS.get(regime, AP_MULTIPLIERS["unknown"])
 
     return {
         "schema": HOMEOSTAT_SCHEMA,

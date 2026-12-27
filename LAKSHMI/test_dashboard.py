@@ -468,6 +468,114 @@ class TestGnosisPortal(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_xp_cockpit_readonly_api_endpoints(self):
+        import sqlite3
+        import threading
+        import urllib.request
+        with tempfile.TemporaryDirectory() as tmp:
+            adb = os.path.join(tmp, "agent_sheets.db")
+            con = sqlite3.connect(adb)
+            con.execute("PRAGMA journal_mode=WAL;")
+            con.execute(
+                """CREATE TABLE agent_sheets (
+                    agent_id TEXT PRIMARY KEY, schema_version TEXT, peer_tier TEXT,
+                    level INTEGER, xp_total INTEGER, xp_next_level INTEGER, sphere_tier INTEGER,
+                    unlocked_nodes_json TEXT, equipped_ap_nodes_json TEXT, posture TEXT,
+                    ap_base_max INTEGER, ap_lakshmi_multiplier REAL, ap_posture_modifier REAL,
+                    ap_effective_max INTEGER, ap_used_session INTEGER, host_regime TEXT,
+                    stats_json TEXT, alignment_json TEXT, streak_json TEXT,
+                    key_spheres_json TEXT, last_cpr_sha256 TEXT, last_demotion_json TEXT, updated_at TEXT
+                )"""
+            )
+            con.execute(
+                "INSERT INTO agent_sheets VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "hydrogen-builder", "lakshmi-agent-sheet/1.1", "local", 7, 1480, 2250, 2,
+                    '["obs.fs_read"]', '["obs.fs_read"]', "on_clock", 24, 0.6, 1.0, 14, 6, "conserve",
+                    '{"calibration":0.92}', '{"dharma_score":0.98}', '{"clean_verified_runs":44}',
+                    '[]', None, None, "2026-12-27T00:00:00+00:00",
+                ),
+            )
+            con.execute(
+                """CREATE TABLE key_spheres (
+                    pass_id TEXT PRIMARY KEY, jti TEXT, issuer_did TEXT, grantee_agent_id TEXT,
+                    allowed_operations_json TEXT, scope_root TEXT, net_allowlist_json TEXT,
+                    max_spend_usdc REAL, ttl_s INTEGER, fork_depth INTEGER, status TEXT,
+                    created_at TEXT, expires_at TEXT, consumed_at TEXT
+                )"""
+            )
+            con.execute(
+                "INSERT INTO key_spheres VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "ks-1", "jti-1", "did:key:lucas", "hydrogen-builder", '["git.push"]',
+                    "/repo", '[]', 0.0, 900, 0, "minted", "2026-12-27T00:00:00+00:00",
+                    "2026-12-27T00:15:00+00:00", None,
+                ),
+            )
+            con.commit()
+            con.close()
+
+            pdb = os.path.join(tmp, "pattern_ledger.db")
+            pcon = sqlite3.connect(pdb)
+            pcon.execute("PRAGMA journal_mode=WAL;")
+            pcon.execute(
+                """CREATE TABLE patterns (
+                    agent_id TEXT, pattern_hash TEXT, tool_name TEXT, exec_basename TEXT,
+                    flag_shape TEXT, scope_root_class TEXT, mutates_disk INTEGER,
+                    touches_network INTEGER, payload_bucket TEXT, alpha REAL, beta REAL,
+                    n_clean INTEGER, d_sessions INTEGER, non_promotable INTEGER,
+                    last_session_id TEXT, last_lane TEXT, last_s_score REAL, promoted_at TEXT, updated_at TEXT,
+                    PRIMARY KEY (agent_id, pattern_hash)
+                )"""
+            )
+            pcon.execute(
+                """CREATE TABLE shadow_observations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, agent_id TEXT, session_id TEXT,
+                    pattern_hash TEXT, tool_name TEXT, exec_basename TEXT, flag_shape TEXT,
+                    scope_root_class TEXT, mutates_disk INTEGER, touches_network INTEGER,
+                    payload_bucket TEXT, non_promotable INTEGER, s_score REAL, lane TEXT,
+                    triage_status TEXT, preview TEXT
+                )"""
+            )
+            pcon.execute(
+                "INSERT INTO shadow_observations (ts, agent_id, session_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class, mutates_disk, touches_network, payload_bucket, non_promotable, s_score, lane, triage_status, preview) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (1000.0, "hydrogen-builder", "s1", "abc", "run_command", "pytest", "-q", "repo_workspace", 0, 0, "small(<1KB)", 0, 0.55, "amber", "pending", "pytest -q"),
+            )
+            pcon.commit()
+            pcon.close()
+
+            with open(os.path.join(tmp, "sphere_grid_v1.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema": "lakshmi-sphere-grid/1.0", "tiers": [], "constellations": [], "nodes": [{"id": "obs.fs_read"}]}, fh)
+
+            handler_cls = dashboard.build_api(tmp, "http://127.0.0.1:9", "http://127.0.0.1:9", "telemetry", 0.2)
+            server = dashboard.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                agents = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/agents", timeout=3).read().decode())
+                self.assertTrue(agents["feed_ok"])
+                self.assertEqual(agents["count"], 1)
+                self.assertEqual(agents["agents"][0]["agent_id"], "hydrogen-builder")
+                self.assertEqual(agents["agents"][0]["ap"]["effective_max"], 14)
+
+                grid = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sphere-grid", timeout=3).read().decode())
+                self.assertTrue(grid["feed_ok"])
+                self.assertEqual(len(grid["nodes"]), 1)
+
+                nq = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/novelty-queue?lane=amber", timeout=3).read().decode())
+                self.assertTrue(nq["feed_ok"])
+                self.assertEqual(nq["count"], 1)
+                self.assertEqual(nq["items"][0]["lane"], "amber")
+
+                ks = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/key-spheres", timeout=3).read().decode())
+                self.assertTrue(ks["feed_ok"])
+                self.assertEqual(ks["count"], 1)
+                self.assertEqual(ks["key_spheres"][0]["pass_id"], "ks-1")
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
