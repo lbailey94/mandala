@@ -1,0 +1,116 @@
+{
+  "schema": "mandala.read_set_observers_bench.v1",
+  "ok": true,
+  "host": {
+    "kernel": "7.0.0-56-generic",
+    "arch": "x86_64",
+    "uid": 1000,
+    "cap_eff": "0000000000000000",
+    "yama_ptrace_scope": 1,
+    "lsm": [
+      "lockdown",
+      "capability",
+      "landlock",
+      "yama",
+      "apparmor",
+      "bpf",
+      "ima",
+      "evm"
+    ]
+  },
+  "observers": {
+    "none": {
+      "observer": "none",
+      "iters": 7,
+      "p50_ms": 43.23,
+      "p95_ms": 45.56,
+      "overhead_ms": 0.0,
+      "samples_ms": [
+        41.57,
+        41.31,
+        43.82,
+        43.23,
+        44.36,
+        46.08,
+        39.3
+      ]
+    },
+    "ptrace-strace": {
+      "observer": "ptrace-strace",
+      "unprivileged_available": true,
+      "ptrace_scope_compatible": true,
+      "requires_ptrace_scope_max": 1,
+      "iters": 7,
+      "p50_ms": 109.06,
+      "p95_ms": 122.58,
+      "overhead_p50_ms": 65.83,
+      "overhead_ratio": 2.52,
+      "meets_h3_under_10ms": false,
+      "sample_read_set_count": 1,
+      "sample_read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+      "samples_ms": [
+        98.81,
+        109.06,
+        106.7,
+        126.17,
+        114.2,
+        106.67,
+        109.11
+      ]
+    },
+    "fanotify": {
+      "observer": "fanotify",
+      "unprivileged_available": true,
+      "requires_cap_sys_admin": false,
+      "ptrace_scope_compatible": true,
+      "probes": {
+        "FAN_CLASS_NOTIF": {
+          "permitted": false,
+          "errno": 1,
+          "error": "EPERM"
+        },
+        "FAN_REPORT_FID": {
+          "permitted": true,
+          "errno": 0,
+          "error": null
+        },
+        "FAN_REPORT_DFID_NAME": {
+          "permitted": true,
+          "errno": 0,
+          "error": null
+        }
+      }
+    },
+    "seccomp-unotify": {
+      "observer": "seccomp-unotify",
+      "unprivileged_available": true,
+      "requires_cap_sys_admin": false,
+      "ptrace_scope_compatible": true,
+      "setup_probe_ms": 2.06,
+      "child_exit_status": 0,
+      "note": "SECCOMP_FILTER_FLAG_NEW_LISTENER succeeds unprivileged with PR_SET_NO_NEW_PRIVS=1; viable zero-ptrace replacement for strace if paired with a supervisor notif loop (requires careful pidfd_getfd / /proc/<pid>/mem path reads and handles TOCTOU)."
+    },
+    "ebpf-tetragon": {
+      "observer": "ebpf-tetragon",
+      "unprivileged_available": false,
+      "requires_privilege": "CAP_BPF+CAP_PERFMON (or root daemon like Tetragon)",
+      "ptrace_scope_compatible": true,
+      "unprivileged_bpf_disabled": 2,
+      "tetragon_installed": false,
+      "tetragon_path": null,
+      "bpftool_installed": true,
+      "bpftool_unprivileged_ok": false,
+      "bpftool_error": "Error: can't get next program: Operation not permitted",
+      "bpftrace_installed": true,
+      "tracefs_readable": false,
+      "daemon_running": false
+    }
+  },
+  "recommendation": {
+    "h3_target_overhead_ms": 10.0,
+    "ptrace_strace_meets_h3": false,
+    "ptrace_scope_value": 1,
+    "ptrace_scope_2_compatible_with_strace": false,
+    "summary": "ptrace-strace adds +65.83 ms p50 (2.52x baseline), exceeding H3 (<10 ms) and incompatible with kernel.yama.ptrace_scope=2. Keep ptrace-strace as OPT-IN (--audit-read-set, 0 ms default overhead) for high-assurance Wave A audit runs. On kernel 7.0.0-56-generic (uid=1000), FAN_CLASS_NOTIF returns EPERM and eBPF/Tetragon requires privilege (unprivileged_bpf_disabled=2); FAN_REPORT_FID/FAN_REPORT_DFID_NAME succeed unprivileged (errno=0, inode-scoped) and seccomp-unotify (SECCOMP_FILTER_FLAG_NEW_LISTENER) succeeds unprivileged (2.06 ms setup). Prototype zero-ptrace seccomp-unotify (or FAN_REPORT_FID where mount marking is unnecessary) for unprivileged H3 (<10 ms) + ptrace_scope=2 compliance, and keep Tetragon eBPF LSM as the privileged production/VPS tier."
+  }
+}

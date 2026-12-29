@@ -44,72 +44,13 @@ if str(ROOT) not in sys.path:
 from continuity_receipt import canonical_bytes, sha256_prefixed  # noqa: E402
 from gate_lite.dual_verify import verify_bundle_dual  # noqa: E402
 from gate_lite.orchestrator import Orchestrator, build_runner  # noqa: E402
+from gate_lite.read_set import (  # noqa: E402
+    compute_read_set_commitment,
+    parse_read_set_from_strace,
+)
 
 RUNNER_BWRAP_LANDLOCK = ROOT / "runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock"
 AGENT_DID = "did:key:zBenchReadSet"
-
-# Matches lines like:
-#   12345 openat(AT_FDCWD, "/workspace/secret.txt", O_RDONLY|O_CLOEXEC) = 3
-#   12345 openat2(AT_FDCWD, "/workspace/a.txt", {flags=O_RDONLY, ...}, 24) = 4
-_OPENAT_RE = re.compile(
-    r'^(?:\[pid\s+\d+\]\s+|\d+\s+)?openat2?\([^,]+,\s*"((?:[^"\\]|\\.)*)",\s*(.*?)\)\s*=\s*(\d+)\b'
-)
-_WRITE_ONLY_RE = re.compile(r"\bO_WRONLY\b")
-_DIRECTORY_RE = re.compile(r"\bO_DIRECTORY\b")
-
-
-def _sha256_file(path: Path) -> tuple[str, int]:
-    h = hashlib.sha256()
-    size = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return f"sha256:{h.hexdigest()}", size
-
-
-def _unescape_strace_path(raw: str) -> str:
-    return raw.encode("latin-1").decode("unicode_escape")
-
-
-def parse_read_set_from_strace(
-    strace_log: str,
-    *,
-    host_workspace: Path,
-    mount_prefix: str = "/workspace",
-) -> list[dict[str, Any]]:
-    """Extract sorted unique `(relpath, sha256, bytes)` for mounted files opened for read."""
-    ws_resolved = host_workspace.resolve()
-    seen: set[str] = set()
-    entries: list[dict[str, Any]] = []
-    prefix = mount_prefix.rstrip("/") + "/"
-
-    for line in strace_log.splitlines():
-        m = _OPENAT_RE.match(line.strip())
-        if not m:
-            continue
-        raw_path, flags, _fd = m.group(1), m.group(2), m.group(3)
-        if _WRITE_ONLY_RE.search(flags) or _DIRECTORY_RE.search(flags):
-            continue
-        path_str = _unescape_strace_path(raw_path)
-        if not path_str.startswith(prefix):
-            continue
-        rel = os.path.normpath(path_str[len(prefix):])
-        if rel in (".", "") or rel.startswith("..") or rel in seen:
-            continue
-        host_file = (ws_resolved / rel).resolve()
-        if ws_resolved not in host_file.parents or not host_file.is_file():
-            continue
-        seen.add(rel)
-        digest, size = _sha256_file(host_file)
-        entries.append({"relpath": rel, "sha256": digest, "bytes": size})
-
-    entries.sort(key=lambda e: e["relpath"])
-    return entries
-
-
-def compute_read_set_commitment(entries: list[dict[str, Any]]) -> str:
-    return sha256_prefixed(canonical_bytes(entries))
 
 
 def run_traced_bwrap_landlock(

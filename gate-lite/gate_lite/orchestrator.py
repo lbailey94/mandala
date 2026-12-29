@@ -30,6 +30,12 @@ from .pre_command import (
     validate_policy,
     validate_vfs,
 )
+from .read_set import (
+    build_strace_argv,
+    enforcer_tier_for_class,
+    make_trace_tempfile,
+    summarize_trace_file,
+)
 
 try:
     from continuity_receipt import __version__ as RECEIPT_RUNTIME_VERSION, records
@@ -211,6 +217,9 @@ class ExecResult:
     egress: list = field(default_factory=list)
     stderr_hash: str | None = None
     killed_by: str | None = None
+    read_set_sha256: str | None = None
+    read_set_count: int | None = None
+    read_set_observer: str = "none"
 
 
 def parse_payload(payload_ref: str) -> dict:
@@ -785,14 +794,20 @@ class SandboxRunner:
     def _wall_seconds(self, slot: dict) -> int:
         return max(int(slot.get("quotas", {}).get("wall_ms", 60000) / 1000), 1)
 
-    def _popen(self, slot: dict, plan: dict, env: dict | None = None):
+    def _popen(
+        self,
+        slot: dict,
+        plan: dict,
+        env: dict | None = None,
+        argv_override: list[str] | None = None,
+    ):
         popen_cwd = None
         if self.profile_id == PROFILE_ID_LANDLOCK_DIRECT:
             ws = plan.get("workspace")
             if ws and Path(ws).is_dir():
                 popen_cwd = ws
         return subprocess.Popen(
-            self._argv(plan),
+            argv_override if argv_override is not None else self._argv(plan),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=False,
@@ -812,7 +827,10 @@ class SandboxRunner:
 
     def _result(self, plan: dict, exit_code: int, stdout: bytes, stderr: bytes,
                 killed_by: str | None = None, resources: dict | None = None,
-                egress: list | None = None) -> ExecResult:
+                egress: list | None = None,
+                read_set_sha256: str | None = None,
+                read_set_count: int | None = None,
+                read_set_observer: str = "none") -> ExecResult:
         return ExecResult(
             exit_code=exit_code,
             stdout_hash=sha256_prefixed(stdout),
@@ -820,6 +838,9 @@ class SandboxRunner:
             egress=egress if egress is not None else [dict(entry) for entry in plan["egress"]],
             stderr_hash=sha256_prefixed(stderr),
             killed_by=killed_by,
+            read_set_sha256=read_set_sha256,
+            read_set_count=read_set_count,
+            read_set_observer=read_set_observer,
         )
 
     def _egress_log_env(self, plan: dict) -> tuple[dict | None, Path | None]:
@@ -844,31 +865,75 @@ class SandboxRunner:
         finally:
             shutil.rmtree(log_dir, ignore_errors=True)
 
-    def run(self, slot: dict, payload_ref: str, on_spawn=None) -> ExecResult:
+    def run(
+        self,
+        slot: dict,
+        payload_ref: str,
+        on_spawn=None,
+        *,
+        audit_read_set: bool = False,
+    ) -> ExecResult:
         self._require_profile()
         plan = parse_payload(payload_ref)
         if slot.get("workspace"):
             plan["workspace"] = slot["workspace"]
         env, log_dir = self._egress_log_env(plan)
-        proc = self._popen(slot, plan, env=env)
-        if on_spawn:
-            on_spawn(proc.pid, os.getpgid(proc.pid), getattr(proc, "unit", None))
-        timed_out = False
+        trace_path: Path | None = None
+        argv_override: list[str] | None = None
+        if audit_read_set:
+            trace_path = make_trace_tempfile()
+            try:
+                argv_override = build_strace_argv(self._argv(plan), trace_path)
+            except Exception:
+                trace_path.unlink(missing_ok=True)
+                raise
         try:
-            stdout, stderr = proc.communicate(timeout=self._wall_seconds(slot) + 10)
-        except subprocess.TimeoutExpired:
-            self._terminate(proc)
-            stdout, stderr = proc.communicate()
-            timed_out = True
-        killed_by = self._inspect_kill(slot, proc)
-        if timed_out and killed_by is None:
-            killed_by = "wall"
-        exit_code = 137 if killed_by else proc.returncode
-        egress = self._egress_log_result(plan, log_dir)
-        if any(entry.get("evidence_error") for entry in (egress or [])):
-            exit_code = 125
-        return self._result(plan, exit_code, stdout or b"", stderr or b"",
-                            killed_by=killed_by, egress=egress)
+            if argv_override is not None:
+                proc = self._popen(slot, plan, env=env, argv_override=argv_override)
+            else:
+                proc = self._popen(slot, plan, env=env)
+            if on_spawn:
+                on_spawn(proc.pid, os.getpgid(proc.pid), getattr(proc, "unit", None))
+            timed_out = False
+            try:
+                stdout, stderr = proc.communicate(timeout=self._wall_seconds(slot) + 10)
+            except subprocess.TimeoutExpired:
+                self._terminate(proc)
+                stdout, stderr = proc.communicate()
+                timed_out = True
+            killed_by = self._inspect_kill(slot, proc)
+            if timed_out and killed_by is None:
+                killed_by = "wall"
+            exit_code = 137 if killed_by else proc.returncode
+            egress = self._egress_log_result(plan, log_dir)
+            if any(entry.get("evidence_error") for entry in (egress or [])):
+                exit_code = 125
+            rs_sha256: str | None = None
+            rs_count: int | None = None
+            rs_observer = "none"
+            if trace_path is not None:
+                rs_summary = summarize_trace_file(
+                    trace_path,
+                    host_workspace=plan.get("workspace"),
+                    unlink=True,
+                )
+                rs_sha256 = rs_summary["read_set_sha256"]
+                rs_count = rs_summary["read_set_count"]
+                rs_observer = rs_summary["read_set_observer"]
+            return self._result(
+                plan,
+                exit_code,
+                stdout or b"",
+                stderr or b"",
+                killed_by=killed_by,
+                egress=egress,
+                read_set_sha256=rs_sha256,
+                read_set_count=rs_count,
+                read_set_observer=rs_observer,
+            )
+        finally:
+            if trace_path is not None:
+                trace_path.unlink(missing_ok=True)
 
 
 class LandlockRunner(SandboxRunner):
@@ -2189,6 +2254,7 @@ class Orchestrator:
         agent_id: str | None = None,
         trace_path: str | None = None,
         auto_rollback: bool = False,
+        audit_read_set: bool = False,
     ) -> dict:
         # Authorization precedes the idempotency cache on every path: a cached
         # result is only returned to a caller that passes the tenant check and
@@ -2335,7 +2401,15 @@ class Orchestrator:
             # Planning can reject malformed payloads before a process exists;
             # use the same reservation/token cleanup as runner pre-start errors.
             runner_profile = self.runner.profile_for(run_slot, payload_ref) if isinstance(self.runner, SandboxRunner) else None
-            result = self.runner.run(run_slot, payload_ref, on_spawn=on_spawn)
+            if audit_read_set:
+                result = self.runner.run(
+                    run_slot,
+                    payload_ref,
+                    on_spawn=on_spawn,
+                    audit_read_set=True,
+                )
+            else:
+                result = self.runner.run(run_slot, payload_ref, on_spawn=on_spawn)
         except Exception:
             # The runner failed before any process of record exists; release
             # the reservation so the slot can be retried, and the token with it.
@@ -2397,9 +2471,14 @@ class Orchestrator:
             ],
             "resources": result.resources,
             "sandbox_class": sandbox_cls,
+            "enforcer_tier": enforcer_tier_for_class(sandbox_cls),
+            "read_set_observer": getattr(result, "read_set_observer", "none") or "none",
             "exit_code": result.exit_code,
             "egress_evidence_complete": not egress_evidence_incomplete,
         }
+        if getattr(result, "read_set_sha256", None) is not None:
+            execution_body["read_set_sha256"] = result.read_set_sha256
+            execution_body["read_set_count"] = int(getattr(result, "read_set_count", 0) or 0)
         if runner_profile is not None:
             execution_body["runner_profile"] = runner_profile
         vm_image = self.runner.vm_image_metadata() if isinstance(self.runner, FirecrackerSnapRunner) else None

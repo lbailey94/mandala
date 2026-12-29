@@ -179,6 +179,16 @@ def main(argv=None) -> int:
     exec_cmd.add_argument("--prefer-kvm", action="store_true", help="prefer firecracker-snap-v1 in optimal homeostatic regime when /dev/kvm snapshot is ready")
     exec_cmd.add_argument("--no-shed", action="store_true", help="downgrade to Tier 1 Landlock instead of shedding load on critical regime")
     exec_cmd.add_argument("--lakshmi-dir", default=None, help="override Lakshmi mirror dir for --homeostat")
+    exec_cmd.add_argument(
+        "--audit-read-set",
+        action="store_true",
+        help="capture deterministic mounted-file read_set_sha256 outside the child trust boundary via strace (0 ms overhead when omitted)",
+    )
+    exec_cmd.add_argument(
+        "--anchor-scitt-log",
+        default=None,
+        help="opt-in SCITT append-only transparency log dir to anchor the resulting chain_head",
+    )
 
     settle = sub.add_parser("settle")
     settle.add_argument("--tenant", required=True)
@@ -220,6 +230,11 @@ def main(argv=None) -> int:
     receipt = sub.add_parser("receipt")
     receipt.add_argument("--task-id", required=True)
     receipt.add_argument("--verdict", action="store_true")
+    receipt.add_argument(
+        "--anchor-scitt-log",
+        default=None,
+        help="opt-in SCITT append-only transparency log dir to anchor the receipt chain_head",
+    )
 
     # -- CLI-first Command & Control plane (agent-automatable JSON) --------
     homeostat_cmd = sub.add_parser("homeostat", help="Read Lakshmi Harmony Vector and compute CLI execution budget")
@@ -757,6 +772,7 @@ def main(argv=None) -> int:
                 token=token,
                 trace_path=args.trace,
                 auto_rollback=args.auto_rollback,
+                audit_read_set=args.audit_read_set,
             )
             if exec_hs is not None:
                 output["homeostat"] = {
@@ -767,6 +783,18 @@ def main(argv=None) -> int:
                     "kekkai_mode": exec_hs["budget"]["kekkai_mode"],
                     "recommended_concurrency": exec_hs["budget"]["recommended_concurrency"],
                 }
+            if args.anchor_scitt_log:
+                tid = output.get("task_id") or orch.task_id_for(args.slot)
+                if tid:
+                    from tools.scitt_anchor import ScittLog  # noqa: PLC0415
+
+                    bundle = orch.receipt(tid)
+                    if bundle.get("chain_head"):
+                        output["scitt_anchor"] = ScittLog(args.anchor_scitt_log).anchor(
+                            chain_head=bundle["chain_head"],
+                            spec_version=str(bundle.get("spec") or "continuity-receipt/0.5"),
+                            run_id=str(tid),
+                        )
         elif args.cmd == "settle":
             output = orch.settle(args.tenant, args.slot, args.rail, args.rail_ref, args.minor)
         elif args.cmd == "terminate":
@@ -785,11 +813,22 @@ def main(argv=None) -> int:
             output = orch.list_(args.tenant)
         elif args.cmd == "receipt":
             bundle = orch.receipt(args.task_id)
+            anchor_rec = None
+            if args.anchor_scitt_log and bundle.get("chain_head"):
+                from tools.scitt_anchor import ScittLog  # noqa: PLC0415
+
+                anchor_rec = ScittLog(args.anchor_scitt_log).anchor(
+                    chain_head=bundle["chain_head"],
+                    spec_version=str(bundle.get("spec") or "continuity-receipt/0.5"),
+                    run_id=str(bundle.get("task_id") or args.task_id),
+                )
             if args.verdict:
                 from continuity_receipt import verify_bundle
                 output = verify_bundle(bundle).as_dict()
             else:
                 output = bundle
+            if anchor_rec is not None:
+                output["scitt_anchor"] = anchor_rec
         else:  # pragma: no cover
             parser.error("unknown command")
     except EmitterError as exc:
