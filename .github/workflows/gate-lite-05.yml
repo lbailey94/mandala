@@ -25,6 +25,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build offline FIPS 204 ML-DSA-87 library
+        run: cargo build --release --manifest-path gate-lite/rust/mldsa87_fips204/Cargo.toml --locked
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
