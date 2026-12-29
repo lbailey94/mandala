@@ -76,11 +76,12 @@ PROFILE_BWRAP_REVIEWED_SHA256S = frozenset({
     "sha256:573236e5328ac2ebb08f59ae3a9805b4f8d12bdef14be8af4450d5463294985f",
 })
 PROFILE_JQ_SHA256 = "sha256:59cfd58d7e470b103aede0e7589cfea929e45ee27f5471f08aa9676ac7bfc566"
-# Reviewed jq digests: Ubuntu 24.04.1/.3 + Debian 13 VPS (1.7.1-6+deb13u4)
+# Reviewed jq digests: Ubuntu 24.04.1/.3 + Ubuntu 24.04.4 (1.7.1-3ubuntu0.24.04.4, Dec 21 2026) + Debian 13 VPS (1.7.1-6+deb13u4)
 PROFILE_JQ_REVIEWED_SHA256S = frozenset({
     PROFILE_JQ_SHA256,
     "sha256:db2438d431415bf932146d36a202e89a1d34650b383dfa86bd5a9e7189dfcdd5",
     "sha256:b0b41584d8c82894b00e6963b1ec25ee8a22645993796eb373fea831c34a30be",
+    "sha256:eee6f2ae7194cf9ea6d8fbfb7132a1556bb54ed19b21f89e2f1de8a2452eec85",
 })
 PROFILE_ID_LANDLOCK = "urn:mandala:runner-profile:landlock-wm-v1"
 PROFILE_WRAPPER_LANDLOCK_SHA256 = "sha256:5ab3e88b48b29de63ba891417800a751ae45152209d4ae6bb12696c8f926b8b8"

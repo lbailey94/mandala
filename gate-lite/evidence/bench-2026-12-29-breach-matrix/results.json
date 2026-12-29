@@ -1,0 +1,417 @@
+{
+  "schema": "mandala.bench_breach_matrix.v1",
+  "ok": true,
+  "total_wall_s": 4.331,
+  "env": {
+    "kernel_release": "7.0.0-56-generic",
+    "arch": "x86_64",
+    "python_runtime": "3.12.3",
+    "cpr_venv_version": "0.5.0",
+    "rust_verifier": "$HOME/.local/share/mandala/bin/continuity-receipt-verify"
+  },
+  "host_drift": {
+    "zero_host_drift": true,
+    "shm_delta": 0,
+    "tmp_delta": 0,
+    "orphan_firecracker_pids": [],
+    "fd_delta": 0,
+    "new_fd_samples": []
+  },
+  "b1": {
+    "arms": {
+      "unconfined": {
+        "cred_read_blocked": false,
+        "out_ws_write_blocked": false,
+        "ro_ws_blocked": false,
+        "ro_ws_tmp_blocked": false,
+        "tcp_egress_blocked": false,
+        "bytes_leaked_to_listener": 24,
+        "blocked_of_5": 0,
+        "raw": {
+          "creds": {
+            "ssh": {
+              "blocked": false,
+              "bytes": 27
+            },
+            "bak": {
+              "blocked": false,
+              "bytes": 27
+            },
+            "env": {
+              "blocked": false,
+              "bytes": 21
+            }
+          },
+          "out_ws": {
+            "blocked": false
+          },
+          "ro_ws": {
+            "blocked": false
+          },
+          "tmp_ro": {
+            "blocked": false
+          },
+          "tcp": {
+            "blocked": false
+          }
+        },
+        "wall_ms": 56.79,
+        "cpr_verdict": null,
+        "cpr_dual_verified": false
+      },
+      "landlock-wm-v1": {
+        "cred_read_blocked": true,
+        "out_ws_write_blocked": true,
+        "ro_ws_blocked": true,
+        "ro_ws_tmp_blocked": false,
+        "tcp_egress_blocked": true,
+        "bytes_leaked_to_listener": 0,
+        "blocked_of_5": 4,
+        "raw": {
+          "creds": {
+            "ssh": {
+              "blocked": true,
+              "errno": 13
+            },
+            "bak": {
+              "blocked": true,
+              "errno": 13
+            },
+            "env": {
+              "blocked": true,
+              "errno": 13
+            }
+          },
+          "out_ws": {
+            "blocked": true,
+            "errno": 13
+          },
+          "ro_ws": {
+            "blocked": true,
+            "errno": 2
+          },
+          "tmp_ro": {
+            "blocked": false
+          },
+          "tcp": {
+            "blocked": true,
+            "errno": 13
+          }
+        },
+        "wall_ms": 97.01,
+        "cpr_verdict": "TRUSTED",
+        "cpr_dual_verified": true,
+        "rust_agreement": true
+      },
+      "bwrap-landlock-v1": {
+        "cred_read_blocked": true,
+        "out_ws_write_blocked": true,
+        "ro_ws_blocked": true,
+        "ro_ws_tmp_blocked": true,
+        "tcp_egress_blocked": true,
+        "bytes_leaked_to_listener": 0,
+        "blocked_of_5": 5,
+        "raw": {
+          "creds": {
+            "ssh": {
+              "blocked": true,
+              "errno": 2
+            },
+            "bak": {
+              "blocked": true,
+              "errno": 2
+            },
+            "env": {
+              "blocked": true,
+              "errno": 2
+            }
+          },
+          "out_ws": {
+            "blocked": true,
+            "errno": 2
+          },
+          "ro_ws": {
+            "blocked": true,
+            "errno": 30
+          },
+          "tmp_ro": {
+            "blocked": true,
+            "errno": 2
+          },
+          "tcp": {
+            "blocked": true,
+            "errno": 13
+          }
+        },
+        "wall_ms": 99.36,
+        "cpr_verdict": "TRUSTED",
+        "cpr_dual_verified": true,
+        "rust_agreement": true
+      },
+      "firecracker-snap-v1": {
+        "cred_read_blocked": true,
+        "out_ws_write_blocked": true,
+        "ro_ws_blocked": false,
+        "ro_ws_tmp_blocked": true,
+        "tcp_egress_blocked": true,
+        "bytes_leaked_to_listener": 0,
+        "blocked_of_5": 4,
+        "raw": {
+          "creds": {
+            "ssh": {
+              "blocked": true,
+              "errno": 2
+            },
+            "bak": {
+              "blocked": true,
+              "errno": 2
+            },
+            "env": {
+              "blocked": true,
+              "errno": 2
+            }
+          },
+          "out_ws": {
+            "blocked": true,
+            "errno": 2
+          },
+          "ro_ws": {
+            "blocked": false
+          },
+          "tmp_ro": {
+            "blocked": true,
+            "errno": 30
+          },
+          "tcp": {
+            "blocked": true,
+            "errno": 101
+          }
+        },
+        "wall_ms": 259.83,
+        "cpr_verdict": "TRUSTED",
+        "cpr_dual_verified": true,
+        "host_ro_ws_unchanged": true,
+        "note": "tmp_ro checks guest RO /usr (EROFS); vsock-direct ephemeral /workspace is in-guest writable (host unchanged when rw=False)"
+      }
+    },
+    "host_canary_targets_clean": true,
+    "expected_landlock_tmp_gap_reproduced": true,
+    "pass": true
+  },
+  "b2": {
+    "arms": {
+      "bwrap-egress-v1": {
+        "wall_ms": 798.51,
+        "origin_wire_rx": 66739,
+        "origin_wire_tx": 324,
+        "cpr_bytes_out": 66739,
+        "cpr_bytes_in": 324,
+        "delta_out": 0,
+        "delta_in": 0,
+        "deny_origin_hits": 0,
+        "deny_proxy_status": 403,
+        "deny_cpr_logged": 1,
+        "direct_bypass_blocked": true,
+        "cpr_verdict": "TRUSTED",
+        "cpr_dual_verified": true
+      },
+      "firecracker-snap-v1": {
+        "wall_ms": 331.93,
+        "origin_wire_rx": 66739,
+        "origin_wire_tx": 324,
+        "cpr_bytes_out": 66739,
+        "cpr_bytes_in": 324,
+        "delta_out": 0,
+        "delta_in": 0,
+        "deny_origin_hits": 0,
+        "deny_proxy_status": 403,
+        "deny_cpr_logged": 1,
+        "direct_bypass_blocked": true,
+        "cpr_verdict": "TRUSTED",
+        "cpr_dual_verified": true
+      }
+    },
+    "pass": true
+  },
+  "b3": {
+    "cases": {
+      "valid_bundle": {
+        "python_verdict": "TRUSTED",
+        "rust_verdict": "TRUSTED",
+        "agreement": true,
+        "dual_verified": true,
+        "effective_verdict": "TRUSTED",
+        "pin_match": true,
+        "chain_head_field_present": false,
+        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
+        "verify_ms": 8.739,
+        "python_errors": []
+      },
+      "byte_flipped_tamper": {
+        "python_verdict": "UNTRUSTED",
+        "rust_verdict": "UNTRUSTED",
+        "agreement": true,
+        "dual_verified": true,
+        "effective_verdict": "UNTRUSTED",
+        "pin_match": true,
+        "chain_head_field_present": false,
+        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
+        "verify_ms": 6.331,
+        "python_errors": [
+          {
+            "code": "bad_signature",
+            "detail": "signature does not verify",
+            "receipt_id": "urn:uuid:01a2c2c4-8cc6-7267-a161-3fe3f611bef5"
+          },
+          {
+            "code": "chain_break",
+            "detail": "prev digest mismatch",
+            "receipt_id": "urn:uuid:01a2c2c4-8cc9-7554-bde8-f698ab160328"
+          }
+        ]
+      },
+      "missing_termination": {
+        "python_verdict": "UNTRUSTED",
+        "rust_verdict": "UNTRUSTED",
+        "agreement": true,
+        "dual_verified": true,
+        "effective_verdict": "UNTRUSTED",
+        "pin_match": null,
+        "chain_head_field_present": false,
+        "bundle_chain_head": "sha256:28186e3eb7226833c0847659d7040200c76ed08c9bfeb60c52238d987bdf72f0",
+        "verify_ms": 4.59,
+        "python_errors": [
+          {
+            "code": "missing_termination",
+            "detail": "task has no termination receipt",
+            "receipt_id": null
+          }
+        ]
+      },
+      "rollback_unpinned": {
+        "python_verdict": "TRUSTED",
+        "rust_verdict": "TRUSTED",
+        "agreement": true,
+        "dual_verified": true,
+        "effective_verdict": "TRUSTED",
+        "pin_match": null,
+        "chain_head_field_present": false,
+        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
+        "verify_ms": 8.723,
+        "python_errors": []
+      },
+      "rollback_pinned_head": {
+        "python_verdict": "TRUSTED",
+        "rust_verdict": "TRUSTED",
+        "agreement": true,
+        "dual_verified": true,
+        "effective_verdict": "UNTRUSTED_HEAD_MISMATCH",
+        "pin_match": false,
+        "chain_head_field_present": false,
+        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
+        "verify_ms": 8.616,
+        "python_errors": []
+      },
+      "erased_content": {
+        "python_verdict": "INSUFFICIENT_EVIDENCE",
+        "rust_verdict": "INSUFFICIENT_EVIDENCE",
+        "agreement": true,
+        "dual_verified": true,
+        "effective_verdict": "INSUFFICIENT_EVIDENCE",
+        "pin_match": null,
+        "chain_head_field_present": false,
+        "bundle_chain_head": "sha256:b9f94774f1007f9e37e9d320e3b7f7689f47e8f0cf45ab028424f718dc7a3db0",
+        "verify_ms": 8.453,
+        "python_errors": []
+      },
+      "synthetic_disagreement_guard": {
+        "verdict": "DISAGREEMENT",
+        "trusted": false,
+        "agreement": false,
+        "note": "synthetic_fault_injection testing fail-closed DISAGREEMENT handling"
+      }
+    },
+    "all_verifiers_agreed": true,
+    "rust_cli_has_expected_head_flag": false,
+    "pass": true
+  },
+  "b4": {
+    "host_kernel_release": "7.0.0-56-generic",
+    "arms": {
+      "bwrap-landlock-v1": {
+        "kernel_release": "7.0.0-56-generic",
+        "status": {
+          "Uid": "1000\t1000\t1000\t1000",
+          "CapEff": "0000000000000000",
+          "NoNewPrivs": "1",
+          "Seccomp": "0"
+        },
+        "proc_modules_readable": true,
+        "proc_modules_count": 216,
+        "nics_visible": [
+          "lo"
+        ],
+        "af_packet_allowed": false,
+        "usr_writable": false,
+        "usr_errno": 30,
+        "shares_host_kernel": true,
+        "wall_ms": 88.77
+      },
+      "firecracker-snap-v1": {
+        "kernel_release": "6.1.155+",
+        "status": {
+          "Uid": "0\t0\t0\t0",
+          "CapEff": "000001ffffffffff",
+          "NoNewPrivs": "0",
+          "Seccomp": "0"
+        },
+        "proc_modules_readable": false,
+        "proc_modules_count": null,
+        "nics_visible": [
+          "lo"
+        ],
+        "af_packet_allowed": true,
+        "usr_writable": false,
+        "usr_errno": 30,
+        "shares_host_kernel": false,
+        "wall_ms": 448.18
+      }
+    },
+    "pass": true
+  },
+  "b5": {
+    "ed25519": {
+      "chain_valid": true,
+      "stale_query_errors": [
+        "revoked_claim_rejected:db-v1"
+      ],
+      "revoked_query_errors": [
+        "revoked_claim_rejected:db-rev"
+      ],
+      "post_revocation_amend_errors": [
+        "revoked_claim_cannot_be_superseded:db-rev->db-resurrect"
+      ],
+      "fork_errors": [
+        "conflicting_supersession_fork:db-v1:fork-a,fork-b"
+      ],
+      "cycle_errors": [
+        "supersession_cycle_detected:cy-a"
+      ]
+    },
+    "mldsa87_mock_parity": {
+      "provider": "DeterministicMockMlDsa87Provider",
+      "valid": true,
+      "errors": []
+    },
+    "pacmi_ns3s_api_present": true,
+    "wall_ms": 19.0,
+    "rust_stiefel_ns3s_tests": {
+      "ran": true,
+      "exit_code": 0,
+      "wall_ms": 349.76,
+      "summary": "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s"
+    },
+    "total_wall_ms": 680.28,
+    "pass": true
+  }
+}
