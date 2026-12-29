@@ -27,20 +27,26 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
 #include <linux/random.h>
+#include <linux/seccomp.h>
 #include <linux/vm_sockets.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -382,6 +388,54 @@ static int start_egress_proxy(uint16_t tcp_port, uint32_t vsock_port) {
     return 0;
 }
 
+static int install_child_seccomp(void) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return -1;
+    }
+
+    /* AF_PACKET policy choice (zero-NIC Firecracker guest):
+     * Firecracker microVMs boot with zero tap/virtio-net NICs (nics_visible == ["lo"]).
+     * Because there is no external NIC to sniff or inject L2 frames onto, AF_PACKET
+     * is left governed by the guest kernel's loopback-only namespace rather than
+     * blocked in this cBPF filter (unlike bwrap-landlock-v1 on the shared host
+     * kernel, which denies AF_PACKET at the host user/netns + Landlock boundary).
+     *
+     * Note: Matches the hashed x86_64 cBPF profile in bwrap-landlock-v1
+     * (sha256:a08945a651b03020a43f59d754312458f90900d30a9754e6721608fd00ead060):
+     * blocks ptrace(101), mount(165), keyctl(250), unshare(272), bpf(321),
+     * userfaultfd(323), io_uring_setup(425) with EPERM.
+     */
+#ifndef __NR_io_uring_setup
+#define __NR_io_uring_setup 425
+#endif
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ptrace, 7, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mount, 6, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_keyctl, 5, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_unshare, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_bpf, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_userfaultfd, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & 0x0000ffff)),
+    };
+    struct sock_fprog prog = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = filter,
+    };
+
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) {
+        if (errno != ENOSYS || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int run_exec_raw(
     uint8_t *raw,
     size_t n,
@@ -445,6 +499,9 @@ static int run_exec_raw(
             setenv("https_proxy", proxy_url, 1);
             unsetenv("NO_PROXY");
             unsetenv("no_proxy");
+        }
+        if (install_child_seccomp() != 0) {
+            _exit(126);
         }
         execvp(argv[0], argv);
         _exit(errno == ENOENT ? 127 : 126);

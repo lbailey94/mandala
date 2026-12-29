@@ -110,4 +110,16 @@ elif [ "$workspace_rw" = 1 ]; then
   exit 64
 fi
 
-exec bwrap "${args[@]}" -- /run/wm-sandbox --exec "$inner_envelope"
+# Seccomp-bpf profile (x86_64; sha256:a08945a651b03020a43f59d754312458f90900d30a9754e6721608fd00ead060):
+# Applied by bwrap *after* namespace/mount setup (parser-pure, cli-readonly, build-sandbox).
+# Blocks ptrace(101), mount(165), keyctl(250), unshare(272), bpf(321), userfaultfd(323),
+# io_uring_setup(425) with EPERM; kills process on non-x86_64 arch.
+arch="$(uname -m)"
+if [ "$arch" != "x86_64" ]; then
+  echo "mandala-sandbox-bwrap-landlock: unsupported arch for seccomp-bpf profile: $arch" >&2
+  exit 78
+fi
+seccomp_bpf_bytes="\x20\x00\x00\x00\x04\x00\x00\x00\x15\x00\x01\x00\x3e\x00\x00\xc0\x06\x00\x00\x00\x00\x00\x00\x80\x20\x00\x00\x00\x00\x00\x00\x00\x15\x00\x07\x00\x65\x00\x00\x00\x15\x00\x06\x00\xa5\x00\x00\x00\x15\x00\x05\x00\xfa\x00\x00\x00\x15\x00\x04\x00\x10\x01\x00\x00\x15\x00\x03\x00\x41\x01\x00\x00\x15\x00\x02\x00\x43\x01\x00\x00\x15\x00\x01\x00\xa9\x01\x00\x00\x06\x00\x00\x00\x00\x00\xff\x7f\x06\x00\x00\x00\x01\x00\x05\x00"
+args+=( --seccomp 3 )
+
+exec bwrap "${args[@]}" -- /run/wm-sandbox --exec "$inner_envelope" 3< <(printf '%b' "$seccomp_bpf_bytes")

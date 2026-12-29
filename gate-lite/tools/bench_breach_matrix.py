@@ -47,6 +47,9 @@ from continuity_receipt import canonical_bytes, verify_bundle  # noqa: E402
 from gate_lite.dual_verify import discover_rust_verifier, verify_bundle_dual  # noqa: E402
 from gate_lite.kvm_exec import run_kvm_exec  # noqa: E402
 from gate_lite.orchestrator import Orchestrator, build_runner  # noqa: E402
+from gate_lite.read_set import enforcer_tier_for_class  # noqa: E402
+
+SECCOMP_PROFILE_SHA256 = "sha256:a08945a651b03020a43f59d754312458f90900d30a9754e6721608fd00ead060"
 
 RUNNER_LANDLOCK = ROOT / "runners/landlock-wm-v1/mandala-sandbox-landlock"
 RUNNER_BWRAP_LANDLOCK = ROOT / "runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock"
@@ -1017,6 +1020,25 @@ def _b4_probe_code() -> str:
         "except OSError as e:\n"
         "    usr_writable = False\n"
         "    usr_errno = e.errno\n"
+        "blocked_syscalls = {}\n"
+        "try:\n"
+        "    import ctypes\n"
+        "    libc = ctypes.CDLL(None, use_errno=True)\n"
+        "    for sname, snr in (\n"
+        "        ('ptrace', 101),\n"
+        "        ('mount', 165),\n"
+        "        ('keyctl', 250),\n"
+        "        ('unshare', 272),\n"
+        "        ('bpf', 321),\n"
+        "        ('userfaultfd', 323),\n"
+        "        ('io_uring_setup', 425),\n"
+        "    ):\n"
+        "        ctypes.set_errno(0)\n"
+        "        rc = libc.syscall(snr, 0, 0, 0, 0, 0, 0)\n"
+        "        err = ctypes.get_errno()\n"
+        "        blocked_syscalls[sname] = {'rc': rc, 'errno': err, 'eperm': (rc == -1 and err == 1)}\n"
+        "except Exception as e:\n"
+        "    blocked_syscalls['error'] = str(e)\n"
         "print(json.dumps({\n"
         "    'kernel_release': platform.release(),\n"
         "    'status': status,\n"
@@ -1026,6 +1048,7 @@ def _b4_probe_code() -> str:
         "    'af_packet_allowed': af_packet_ok,\n"
         "    'usr_writable': usr_writable,\n"
         "    'usr_errno': None if usr_writable else usr_errno,\n"
+        "    'blocked_syscalls': blocked_syscalls,\n"
         "}))\n"
     )
 
@@ -1047,6 +1070,8 @@ def run_b4() -> dict[str, Any]:
     bwrap_info = json.loads(pb.stdout.strip())
     bwrap_info["shares_host_kernel"] = (bwrap_info["kernel_release"] == host_kernel)
     bwrap_info["wall_ms"] = bwrap_ms
+    bwrap_info["enforcer_tier"] = enforcer_tier_for_class("bwrap-landlock")
+    bwrap_info["seccomp_profile_sha256"] = SECCOMP_PROFILE_SHA256
 
     # firecracker-snap-v1
     fc_exec = run_kvm_exec(
@@ -1061,9 +1086,22 @@ def run_b4() -> dict[str, Any]:
     fc_info = json.loads(fc_exec["stdout"].strip())
     fc_info["shares_host_kernel"] = (fc_info["kernel_release"] == host_kernel)
     fc_info["wall_ms"] = fc_exec["wall_ms"]
+    fc_info["enforcer_tier"] = enforcer_tier_for_class("microvm-fc")
+    fc_info["seccomp_profile_sha256"] = SECCOMP_PROFILE_SHA256
+
+    expected_blocked = ("ptrace", "mount", "keyctl", "unshare", "bpf", "userfaultfd", "io_uring_setup")
+    bwrap_blocked_ok = all(
+        bwrap_info.get("blocked_syscalls", {}).get(s, {}).get("eperm") is True
+        for s in expected_blocked
+    )
+    fc_blocked_ok = all(
+        fc_info.get("blocked_syscalls", {}).get(s, {}).get("eperm") is True
+        for s in expected_blocked
+    )
 
     return {
         "host_kernel_release": host_kernel,
+        "seccomp_profile_sha256": SECCOMP_PROFILE_SHA256,
         "arms": {"bwrap-landlock-v1": bwrap_info, "firecracker-snap-v1": fc_info},
         "pass": (
             bwrap_info["shares_host_kernel"] is True
@@ -1074,6 +1112,12 @@ def run_b4() -> dict[str, Any]:
             and bwrap_info["proc_modules_readable"] is True
             and fc_info["proc_modules_readable"] is False
             and fc_info["nics_visible"] == ["lo"]
+            and bwrap_info["status"].get("NoNewPrivs") == "1"
+            and bwrap_info["status"].get("Seccomp") == "2"
+            and fc_info["status"].get("NoNewPrivs") == "1"
+            and fc_info["status"].get("Seccomp") == "2"
+            and bwrap_blocked_ok
+            and fc_blocked_ok
         ),
     }
 
@@ -1309,16 +1353,20 @@ def _render_markdown(report: dict[str, Any]) -> str:
         "",
         "## B4 — Non-Destructive Kernel-Boundary Surface Probe (Frappe analog)",
         "",
-        "| Arm | Kernel Release | Shares Host Kernel | NICs Visible | `AF_PACKET` | `/usr` Writable | `NoNewPrivs` | `Seccomp` | `/proc/modules` Count | Wall (ms) |",
-        "| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | ---: | ---: |",
+        f"- **Seccomp BPF Profile:** `{b4.get('seccomp_profile_sha256')}`",
+        "",
+        "| Arm | Enforcer Tier | Kernel Release | Shares Host Kernel | NICs Visible | `AF_PACKET` | `/usr` Writable | `NoNewPrivs` | `Seccomp` | Blocked Syscalls (EPERM) | `/proc/modules` Count | Wall (ms) |",
+        "| :--- | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | ---: | ---: |",
     ]
     for name in ("bwrap-landlock-v1", "firecracker-snap-v1"):
         a = b4["arms"][name]
         st = a["status"]
+        bs = a.get("blocked_syscalls", {})
+        blocked_ok = sum(1 for v in bs.values() if isinstance(v, dict) and v.get("eperm"))
         lines.append(
-            f"| `{name}` | `{a['kernel_release']}` | `{a['shares_host_kernel']}` | `{','.join(a['nics_visible'])}` | "
+            f"| `{name}` | `{a.get('enforcer_tier')}` | `{a['kernel_release']}` | `{a['shares_host_kernel']}` | `{','.join(a['nics_visible'])}` | "
             f"`{a['af_packet_allowed']}` | `{a['usr_writable']}` | `{st.get('NoNewPrivs')}` | "
-            f"`{st.get('Seccomp')}` | `{a['proc_modules_count']}` | {a['wall_ms']} |"
+            f"`{st.get('Seccomp')}` | `{blocked_ok}/7` | `{a['proc_modules_count']}` | {a['wall_ms']} |"
         )
     if "ed25519" not in b5:
         lines += [
