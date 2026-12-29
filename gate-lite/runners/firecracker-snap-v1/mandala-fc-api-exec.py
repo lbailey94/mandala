@@ -475,7 +475,8 @@ def exec_in_snapshot(
     if workspace is not None and workspace.is_dir() and blk_capable:
         if ws_transport == "virtio-blk":
             use_virtio_blk = True
-        elif ws_transport == "auto" and ws_total > VIRTIO_BLK_AUTO_THRESHOLD:
+        elif ws_transport == "auto" and (not rw or ws_total > VIRTIO_BLK_AUTO_THRESHOLD):
+            # Enforce kernel-level MS_RDONLY (/workspace EROFS) whenever rw=False.
             use_virtio_blk = True
 
     tmp_base = "/dev/shm" if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None

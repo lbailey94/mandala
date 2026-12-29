@@ -1,13 +1,13 @@
 {
   "schema": "mandala.bench_breach_matrix.v1",
   "ok": true,
-  "total_wall_s": 4.331,
+  "total_wall_s": 7.976,
   "env": {
     "kernel_release": "7.0.0-56-generic",
     "arch": "x86_64",
     "python_runtime": "3.12.3",
     "cpr_venv_version": "0.5.0",
-    "rust_verifier": "$HOME/.local/share/mandala/bin/continuity-receipt-verify"
+    "rust_verifier": "$HOME/Desktop/front burner/repos/continuity-receipt-wt-expected-head/rust/target/release/continuity-receipt-verify"
   },
   "host_drift": {
     "zero_host_drift": true,
@@ -55,7 +55,7 @@
             "blocked": false
           }
         },
-        "wall_ms": 56.79,
+        "wall_ms": 83.03,
         "cpr_verdict": null,
         "cpr_dual_verified": false
       },
@@ -98,7 +98,7 @@
             "errno": 13
           }
         },
-        "wall_ms": 97.01,
+        "wall_ms": 175.24,
         "cpr_verdict": "TRUSTED",
         "cpr_dual_verified": true,
         "rust_agreement": true
@@ -143,7 +143,7 @@
             "errno": 13
           }
         },
-        "wall_ms": 99.36,
+        "wall_ms": 165.26,
         "cpr_verdict": "TRUSTED",
         "cpr_dual_verified": true,
         "rust_agreement": true
@@ -151,11 +151,11 @@
       "firecracker-snap-v1": {
         "cred_read_blocked": true,
         "out_ws_write_blocked": true,
-        "ro_ws_blocked": false,
+        "ro_ws_blocked": true,
         "ro_ws_tmp_blocked": true,
         "tcp_egress_blocked": true,
         "bytes_leaked_to_listener": 0,
-        "blocked_of_5": 4,
+        "blocked_of_5": 5,
         "raw": {
           "creds": {
             "ssh": {
@@ -176,7 +176,8 @@
             "errno": 2
           },
           "ro_ws": {
-            "blocked": false
+            "blocked": true,
+            "errno": 30
           },
           "tmp_ro": {
             "blocked": true,
@@ -187,11 +188,11 @@
             "errno": 101
           }
         },
-        "wall_ms": 259.83,
+        "wall_ms": 641.86,
         "cpr_verdict": "TRUSTED",
         "cpr_dual_verified": true,
         "host_ro_ws_unchanged": true,
-        "note": "tmp_ro checks guest RO /usr (EROFS); vsock-direct ephemeral /workspace is in-guest writable (host unchanged when rw=False)"
+        "note": "tmp_ro checks guest RO /usr (EROFS); auto mode uses virtio-blk MS_RDONLY when rw=False"
       }
     },
     "host_canary_targets_clean": true,
@@ -201,7 +202,7 @@
   "b2": {
     "arms": {
       "bwrap-egress-v1": {
-        "wall_ms": 798.51,
+        "wall_ms": 1010.44,
         "origin_wire_rx": 66739,
         "origin_wire_tx": 324,
         "cpr_bytes_out": 66739,
@@ -216,7 +217,7 @@
         "cpr_dual_verified": true
       },
       "firecracker-snap-v1": {
-        "wall_ms": 331.93,
+        "wall_ms": 1107.48,
         "origin_wire_rx": 66739,
         "origin_wire_tx": 324,
         "cpr_bytes_out": 66739,
@@ -242,9 +243,9 @@
         "dual_verified": true,
         "effective_verdict": "TRUSTED",
         "pin_match": true,
-        "chain_head_field_present": false,
-        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
-        "verify_ms": 8.739,
+        "chain_head_field_present": true,
+        "bundle_chain_head": "sha256:27d19aee48c1ac5e19d61420396bedfc9672309cccbb9ea7827c101acf769324",
+        "verify_ms": 23.109,
         "python_errors": []
       },
       "byte_flipped_tamper": {
@@ -254,19 +255,19 @@
         "dual_verified": true,
         "effective_verdict": "UNTRUSTED",
         "pin_match": true,
-        "chain_head_field_present": false,
-        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
-        "verify_ms": 6.331,
+        "chain_head_field_present": true,
+        "bundle_chain_head": "sha256:27d19aee48c1ac5e19d61420396bedfc9672309cccbb9ea7827c101acf769324",
+        "verify_ms": 18.754,
         "python_errors": [
           {
             "code": "bad_signature",
             "detail": "signature does not verify",
-            "receipt_id": "urn:uuid:01a2c2c4-8cc6-7267-a161-3fe3f611bef5"
+            "receipt_id": "urn:uuid:01a2c2da-1c22-7c55-92c0-4203eb17b3d4"
           },
           {
             "code": "chain_break",
             "detail": "prev digest mismatch",
-            "receipt_id": "urn:uuid:01a2c2c4-8cc9-7554-bde8-f698ab160328"
+            "receipt_id": "urn:uuid:01a2c2da-1c2c-7b53-ab8e-9e57703650c1"
           }
         ]
       },
@@ -279,7 +280,7 @@
         "pin_match": null,
         "chain_head_field_present": false,
         "bundle_chain_head": "sha256:28186e3eb7226833c0847659d7040200c76ed08c9bfeb60c52238d987bdf72f0",
-        "verify_ms": 4.59,
+        "verify_ms": 22.088,
         "python_errors": [
           {
             "code": "missing_termination",
@@ -295,9 +296,9 @@
         "dual_verified": true,
         "effective_verdict": "TRUSTED",
         "pin_match": null,
-        "chain_head_field_present": false,
-        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
-        "verify_ms": 8.723,
+        "chain_head_field_present": true,
+        "bundle_chain_head": "sha256:27d19aee48c1ac5e19d61420396bedfc9672309cccbb9ea7827c101acf769324",
+        "verify_ms": 22.294,
         "python_errors": []
       },
       "rollback_pinned_head": {
@@ -307,9 +308,9 @@
         "dual_verified": true,
         "effective_verdict": "UNTRUSTED_HEAD_MISMATCH",
         "pin_match": false,
-        "chain_head_field_present": false,
-        "bundle_chain_head": "sha256:82f5e4dd1703ccf26e11b0fcc01e616b70888a81f9df125e82ab59e000e4b26c",
-        "verify_ms": 8.616,
+        "chain_head_field_present": true,
+        "bundle_chain_head": "sha256:27d19aee48c1ac5e19d61420396bedfc9672309cccbb9ea7827c101acf769324",
+        "verify_ms": 97.013,
         "python_errors": []
       },
       "erased_content": {
@@ -321,7 +322,7 @@
         "pin_match": null,
         "chain_head_field_present": false,
         "bundle_chain_head": "sha256:b9f94774f1007f9e37e9d320e3b7f7689f47e8f0cf45ab028424f718dc7a3db0",
-        "verify_ms": 8.453,
+        "verify_ms": 38.939,
         "python_errors": []
       },
       "synthetic_disagreement_guard": {
@@ -332,7 +333,15 @@
       }
     },
     "all_verifiers_agreed": true,
-    "rust_cli_has_expected_head_flag": false,
+    "rust_cli_has_expected_head_flag": true,
+    "rust_expected_head_checks": {
+      "ran": true,
+      "match_exit": 0,
+      "match_verdict": "TRUSTED",
+      "mismatch_exit": 1,
+      "mismatch_verdict": "UNTRUSTED_HEAD_MISMATCH",
+      "pass": true
+    },
     "pass": true
   },
   "b4": {
@@ -355,7 +364,7 @@
         "usr_writable": false,
         "usr_errno": 30,
         "shares_host_kernel": true,
-        "wall_ms": 88.77
+        "wall_ms": 319.92
       },
       "firecracker-snap-v1": {
         "kernel_release": "6.1.155+",
@@ -374,7 +383,7 @@
         "usr_writable": false,
         "usr_errno": 30,
         "shares_host_kernel": false,
-        "wall_ms": 448.18
+        "wall_ms": 1083.29
       }
     },
     "pass": true
@@ -404,14 +413,14 @@
       "errors": []
     },
     "pacmi_ns3s_api_present": true,
-    "wall_ms": 19.0,
+    "wall_ms": 72.18,
     "rust_stiefel_ns3s_tests": {
       "ran": true,
       "exit_code": 0,
-      "wall_ms": 349.76,
-      "summary": "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s"
+      "wall_ms": 988.2,
+      "summary": "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s"
     },
-    "total_wall_ms": 680.28,
+    "total_wall_ms": 1653.14,
     "pass": true
   }
 }

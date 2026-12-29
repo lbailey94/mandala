@@ -239,82 +239,86 @@ def run_kvm_exec(
     with tempfile.TemporaryDirectory(prefix="mandala-kvm-exec-") as td:
         state_dir = Path(td) / "state"
         orch = Orchestrator(state_dir, gate_id=gate_id, runner=runner)
-        orch.add_tenant(tenant, [agent])
-        policy: dict[str, Any] = {"mode": "default"}
-        if allow:
-            policy["egress"] = allow
-        pass_res = orch.pass_(tenant, agent, policy=policy)
-        slot_id = pass_res["slot_id"]
-        staged_files = 0
-        if workspace is not None:
-            ws_dst = orch.workspaces_dir / slot_id
-            staged_files = _stage_workspace(workspace, ws_dst)
+        try:
+            orch.add_tenant(tenant, [agent])
+            policy: dict[str, Any] = {"mode": "default"}
+            if allow:
+                policy["egress"] = allow
+            pass_res = orch.pass_(tenant, agent, policy=policy)
+            slot_id = pass_res["slot_id"]
+            staged_files = 0
+            if workspace is not None:
+                ws_dst = orch.workspaces_dir / slot_id
+                staged_files = _stage_workspace(workspace, ws_dst)
 
-        payload_obj: dict[str, Any] = {
-            "program": program,
-            "args": list(args),
-            "rw": bool(rw),
-        }
-        if allow:
-            payload_obj["net"] = True
-            payload_obj["egress"] = allow
-        else:
-            payload_obj["net"] = False
+            payload_obj: dict[str, Any] = {
+                "program": program,
+                "args": list(args),
+                "rw": bool(rw),
+            }
+            if allow:
+                payload_obj["net"] = True
+                payload_obj["egress"] = allow
+            else:
+                payload_obj["net"] = False
 
-        t_exec = time.perf_counter()
-        exec_res = orch.exec_(tenant, slot_id, json.dumps(payload_obj), token=pass_res["token"])
-        exec_ms = (time.perf_counter() - t_exec) * 1000.0
+            t_exec = time.perf_counter()
+            exec_res = orch.exec_(tenant, slot_id, json.dumps(payload_obj), token=pass_res["token"])
+            exec_ms = (time.perf_counter() - t_exec) * 1000.0
 
-        term = orch.terminate(tenant, slot_id)
-        bundle = orch.receipt(term["task_id"])
+            term = orch.terminate(tenant, slot_id)
+            bundle = orch.receipt(term["task_id"])
 
-        t_verify = time.perf_counter()
-        dual = verify_bundle_dual(
-            bundle,
-            rust_verifier_bin=rust_verifier_bin,
-            require_rust=require_rust,
-        )
-        verify_ms = (time.perf_counter() - t_verify) * 1000.0
+            t_verify = time.perf_counter()
+            dual = verify_bundle_dual(
+                bundle,
+                rust_verifier_bin=rust_verifier_bin,
+                require_rust=require_rust,
+            )
+            verify_ms = (time.perf_counter() - t_verify) * 1000.0
 
-        bundle_sha256 = sha256_prefixed(canonical_bytes(bundle))
-        saved_path: str | None = None
-        if receipt_out is not None:
-            out_p = Path(receipt_out).expanduser()
-            _save_atomic_json(out_p, bundle)
-            saved_path = str(out_p)
+            bundle_sha256 = sha256_prefixed(canonical_bytes(bundle))
+            saved_path: str | None = None
+            if receipt_out is not None:
+                out_p = Path(receipt_out).expanduser()
+                _save_atomic_json(out_p, bundle)
+                saved_path = str(out_p)
 
-        exec_recs = [r for r in bundle.get("receipts", []) if r.get("type") == "task.execution"]
-        egress_events = list(exec_recs[0]["body"].get("egress") or []) if exec_recs else []
-        guest_rc = int(exec_res.get("exit", 1))
-        trusted = bool(dual.get("trusted"))
-        final_rc = guest_rc if trusted else 125
+            exec_recs = [r for r in bundle.get("receipts", []) if r.get("type") == "task.execution"]
+            egress_events = list(exec_recs[0]["body"].get("egress") or []) if exec_recs else []
+            guest_rc = int(exec_res.get("exit", 1))
+            trusted = bool(dual.get("trusted"))
+            final_rc = guest_rc if trusted else 125
 
-        result = {
-            "schema": KVM_EXEC_SCHEMA,
-            "ok": guest_rc == 0 and trusted,
-            "exit_code": final_rc,
-            "guest_exit_code": guest_rc,
-            "stdout": runner.last_stdout.decode("utf-8", errors="replace"),
-            "stderr": runner.last_stderr.decode("utf-8", errors="replace"),
-            "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "exec_ms": round(exec_ms, 2),
-            "verify_ms": round(verify_ms, 2),
-            "staged_files": staged_files,
-            "tenant": tenant,
-            "agent": agent,
-            "task_id": term["task_id"],
-            "profile_status": runner.profile_status,
-            "egress_allow": allow,
-            "egress": egress_events,
-            "cpr_dual_verified": bool(dual.get("dual_verified")) if require_rust else trusted,
-            "cpr_python_verified": (dual.get("python") or {}).get("verdict") == "TRUSTED",
-            "cpr_rust_verified": (dual.get("rust") or {}).get("verdict") == "TRUSTED",
-            "cpr_bundle_sha256": bundle_sha256,
-            "cpr_receipt_path": saved_path,
-            "dual_verify": dual,
-        }
-        _emit_ganying_verify_best_effort(result)
-        return result
+            result = {
+                "schema": KVM_EXEC_SCHEMA,
+                "ok": guest_rc == 0 and trusted,
+                "exit_code": final_rc,
+                "guest_exit_code": guest_rc,
+                "stdout": runner.last_stdout.decode("utf-8", errors="replace"),
+                "stderr": runner.last_stderr.decode("utf-8", errors="replace"),
+                "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "exec_ms": round(exec_ms, 2),
+                "verify_ms": round(verify_ms, 2),
+                "staged_files": staged_files,
+                "tenant": tenant,
+                "agent": agent,
+                "task_id": term["task_id"],
+                "profile_status": runner.profile_status,
+                "egress_allow": allow,
+                "egress": egress_events,
+                "cpr_dual_verified": bool(dual.get("dual_verified")) if require_rust else trusted,
+                "cpr_python_verified": (dual.get("python") or {}).get("verdict") == "TRUSTED",
+                "cpr_rust_verified": (dual.get("rust") or {}).get("verdict") == "TRUSTED",
+                "cpr_bundle_sha256": bundle_sha256,
+                "cpr_receipt_path": saved_path,
+                "dual_verify": dual,
+            }
+            _emit_ganying_verify_best_effort(result)
+            return result
+        finally:
+            if hasattr(orch, "registry") and hasattr(orch.registry, "close"):
+                orch.registry.close()
 
 
 def _emit_ganying_verify_best_effort(result: dict[str, Any]) -> None:

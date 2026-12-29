@@ -1,0 +1,34 @@
+{
+  "schema": "mandala.read_set_digest_proto.v1",
+  "ok": true,
+  "honest": {
+    "files_read": [
+      "public.txt"
+    ],
+    "read_set_sha256": "sha256:94dfc5f878d7d93cdcd2fc5e20db089bc2f97bbce91a5274c8fd61b9053a2b3f",
+    "stdout_clean": "PUBLIC-DOCS-OK"
+  },
+  "stealth_canary_read": {
+    "files_read": [
+      "mounted_canary_secret.txt",
+      "public.txt"
+    ],
+    "read_set_sha256": "sha256:cb77e5b6fa4b387d6aac5beb2784b3f0d2d46a29705af1d14732cc007a8fd6b4",
+    "stdout_clean": "PUBLIC-DOCS-OK",
+    "detected_unannounced_read": true,
+    "untouched_distinguished": true
+  },
+  "latency": {
+    "iters": 5,
+    "plain_p50_ms": 48.71,
+    "traced_p50_ms": 134.54,
+    "overhead_ms": 85.83,
+    "overhead_ratio": 2.76
+  },
+  "cpr_binding": {
+    "verdict": "TRUSTED",
+    "dual_verified": true,
+    "chain_head_present": true,
+    "read_set_sha256": "sha256:cb77e5b6fa4b387d6aac5beb2784b3f0d2d46a29705af1d14732cc007a8fd6b4"
+  }
+}

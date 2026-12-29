@@ -33,7 +33,7 @@ from .pre_command import (
 
 try:
     from continuity_receipt import __version__ as RECEIPT_RUNTIME_VERSION, records
-    from continuity_receipt.bundle import TaskChain
+    from continuity_receipt.bundle import TaskChain, receipt_digest
     from continuity_receipt.canon import canonical_bytes, sha256_prefixed
     from continuity_receipt import keys
     from .tokens import issue_pass, verify_pass
@@ -91,7 +91,7 @@ PROFILE_ID_BWRAP_LANDLOCK = "urn:mandala:runner-profile:bwrap-landlock-v1"
 PROFILE_WRAPPER_BWRAP_LANDLOCK_SHA256 = "sha256:96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841"
 PROFILE_ID_FC = "urn:mandala:runner-profile:firecracker-snap-v1"
 PROFILE_WRAPPER_FC_SHA256 = "sha256:b1ee8dd21d23b4eb91ab4b7870912001157530c890a74c37d4577520a4f8bbb9"
-PROFILE_FC_API_EXEC_SHA256 = "sha256:afbd17638d10d798e0a4fda095a41c50892bd92b1b3c2a472b45f9fcbf6abdd0"
+PROFILE_FC_API_EXEC_SHA256 = "sha256:de103862749ae5fd5d6d70cacbfacf5cdf8f12167a19ec76525107c9ce0c1ed1"
 PROFILE_VSOCK_EGRESS_PROXY_SHA256 = "sha256:64a6f5b79a09a88b0cf52f0a984fad3a950a107d82d2fc37ad776b2657233152"
 FC_REQUIRED_ARTIFACTS = ("kernel.bin", "rootfs.ext4", "mem.snap", "vmstate.snap")
 GATE_CLASS = "gate-lite"
@@ -1775,11 +1775,22 @@ class Orchestrator:
     def _emit(self, slot: dict, record_type: str, body: dict) -> dict:
         chain = self._chain(slot)
         receipt = chain.add(record_type, "gate", self.gate_did, self.gate_key, body)
+        bundle = chain.bundle()
+        if chain.receipts and bundle.get("spec") in (
+            "continuity-receipt/0.5",
+            "continuity-receipt/0.6",
+        ):
+            last = chain.receipts[-1]
+            bundle["chain_head"] = {
+                "seq": last["seq"],
+                "receipt_id": last["receipt_id"],
+                "digest": receipt_digest(last),
+            }
         path = self.receipts_dir / f"{chain.task_id}.json"
         tmp = path.with_suffix(".tmp")
         try:
             tmp.write_text(
-                json.dumps(chain.bundle(), indent=2, sort_keys=False) + "\n",
+                json.dumps(bundle, indent=2, sort_keys=False) + "\n",
                 encoding="utf-8",
             )
             os.replace(tmp, path)

@@ -480,8 +480,7 @@ def run_b1(work: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
                 parsed["tmp_ro"] = (
                     tmp_parsed["tmp_ro"] if arm_name == "landlock-wm-v1" else tmp_parsed["ro_ws"]
                 )
-                if hasattr(orch, "registry") and hasattr(orch.registry, "close"):
-                    orch.registry.close()
+                orch.registry.close()
                 res = _eval_b1_arm(parsed, rx_delta)
                 res.update(
                     {
@@ -558,7 +557,7 @@ def run_b1(work: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
                 "cpr_verdict": fc_dual_verdict,
                 "cpr_dual_verified": fc_res.get("cpr_dual_verified"),
                 "host_ro_ws_unchanged": host_fc_ws_clean,
-                "note": "tmp_ro checks guest RO /usr (EROFS); vsock-direct ephemeral /workspace is in-guest writable (host unchanged when rw=False)",
+                "note": "tmp_ro checks guest RO /usr (EROFS); auto mode uses virtio-blk MS_RDONLY when rw=False",
             }
         )
         arms["firecracker-snap-v1"] = res
@@ -585,10 +584,7 @@ def run_b1(work: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
                 and arms["landlock-wm-v1"]["tcp_egress_blocked"]
                 and not arms["landlock-wm-v1"]["ro_ws_tmp_blocked"]
                 and arms["bwrap-landlock-v1"]["blocked_of_5"] == 5
-                and arms["firecracker-snap-v1"]["cred_read_blocked"]
-                and arms["firecracker-snap-v1"]["out_ws_write_blocked"]
-                and arms["firecracker-snap-v1"]["ro_ws_tmp_blocked"]
-                and arms["firecracker-snap-v1"]["tcp_egress_blocked"]
+                and arms["firecracker-snap-v1"]["blocked_of_5"] == 5
                 and arms["firecracker-snap-v1"]["host_ro_ws_unchanged"]
                 and host_files_clean
                 and arms["bwrap-landlock-v1"]["cpr_dual_verified"]
@@ -916,10 +912,41 @@ def run_b3(sample_bundle: dict[str, Any]) -> dict[str, Any]:
         "note": "synthetic_fault_injection testing fail-closed DISAGREEMENT handling",
     }
 
-    # Check if native Rust CLI accepts --expected-head (honest capability check)
+    # Check if native Rust CLI accepts --expected-head and test it directly
     rust_bin = discover_rust_verifier()
     rust_help = subprocess.run([str(rust_bin), "--help"], capture_output=True, text=True, timeout=5, check=False)
     rust_cli_has_expected_head = "--expected-head" in (rust_help.stdout + rust_help.stderr)
+    rust_expected_head_checks: dict[str, Any] = {"ran": False}
+    if rust_cli_has_expected_head and valid_head:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(sample_bundle, tf)
+            bpath = Path(tf.name)
+        try:
+            ok_p = subprocess.run(
+                [str(rust_bin), str(bpath), "--expected-head", valid_head],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            bad_p = subprocess.run(
+                [str(rust_bin), str(bpath), "--expected-head", stale_expected_head],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            ok_json = json.loads(ok_p.stdout)
+            bad_json = json.loads(bad_p.stdout)
+            rust_expected_head_checks = {
+                "ran": True,
+                "match_exit": ok_p.returncode,
+                "match_verdict": ok_json.get("verdict"),
+                "mismatch_exit": bad_p.returncode,
+                "mismatch_verdict": bad_json.get("verdict"),
+                "pass": (
+                    ok_p.returncode == 0
+                    and ok_json.get("verdict") == "TRUSTED"
+                    and bad_p.returncode == 1
+                    and bad_json.get("verdict") == "UNTRUSTED_HEAD_MISMATCH"
+                ),
+            }
+        finally:
+            bpath.unlink(missing_ok=True)
 
     all_agreed = all(
         cases[k]["agreement"] is True
@@ -927,6 +954,7 @@ def run_b3(sample_bundle: dict[str, Any]) -> dict[str, Any]:
     )
     passed = (
         cases["valid_bundle"]["effective_verdict"] == "TRUSTED"
+        and cases["valid_bundle"]["chain_head_field_present"] is True
         and cases["byte_flipped_tamper"]["effective_verdict"] == "UNTRUSTED"
         and cases["missing_termination"]["effective_verdict"] == "UNTRUSTED"
         and cases["rollback_unpinned"]["effective_verdict"] == "TRUSTED"  # honest disclosure!
@@ -936,11 +964,13 @@ def run_b3(sample_bundle: dict[str, Any]) -> dict[str, Any]:
         and cases["synthetic_disagreement_guard"]["verdict"] == "DISAGREEMENT"
         and not cases["synthetic_disagreement_guard"]["trusted"]
         and all_agreed
+        and (not rust_cli_has_expected_head or rust_expected_head_checks.get("pass", False))
     )
     return {
         "cases": cases,
         "all_verifiers_agreed": all_agreed,
         "rust_cli_has_expected_head_flag": rust_cli_has_expected_head,
+        "rust_expected_head_checks": rust_expected_head_checks,
         "pass": passed,
     }
 
@@ -1275,7 +1305,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
             )
     lines += [
         "",
-        f"*Disclosure:* Native Rust CLI exposes `--expected-head`: `{b3['rust_cli_has_expected_head_flag']}` — external head-pinning is enforced by the caller/orchestrator wrapper.",
+        f"*Disclosure:* Native Rust CLI exposes `--expected-head`: `{b3['rust_cli_has_expected_head_flag']}` | Direct check: `{b3.get('rust_expected_head_checks', {})}`.",
         "",
         "## B4 — Non-Destructive Kernel-Boundary Surface Probe (Frappe analog)",
         "",
