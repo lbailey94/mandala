@@ -17,10 +17,15 @@ class BwrapLandlockArgvTests(unittest.TestCase):
         self.directory = Path(self.tmp.name)
         self.capture = self.directory / "argv.json"
         self.bwrap_capture = self.directory / "bwrap"
+        self.seccomp_capture = self.directory / "seccomp.bpf"
         self.bwrap_capture.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
-            "with open(os.environ['ARGV_CAPTURE'], 'w') as f: json.dump(sys.argv[1:], f)\n",
+            "with open(os.environ['ARGV_CAPTURE'], 'w') as f: json.dump(sys.argv[1:], f)\n"
+            "if '--seccomp' in sys.argv:\n"
+            "    fd = int(sys.argv[sys.argv.index('--seccomp') + 1])\n"
+            "    with open(os.environ['SECCOMP_CAPTURE'], 'wb') as sf:\n"
+            "        sf.write(os.read(fd, 4096))\n",
             encoding="utf-8",
         )
         self.bwrap_capture.chmod(0o755)
@@ -32,6 +37,7 @@ class BwrapLandlockArgvTests(unittest.TestCase):
         env = os.environ.copy()
         env["PATH"] = f"{self.directory}:{env['PATH']}"
         env["ARGV_CAPTURE"] = str(self.capture)
+        env["SECCOMP_CAPTURE"] = str(self.seccomp_capture)
         env["WM_SANDBOX_BIN"] = str(self.fake_wm)
         env["HOME"] = "/nonexistent"
         result = subprocess.run(
@@ -58,6 +64,16 @@ class BwrapLandlockArgvTests(unittest.TestCase):
         self.assertIn(
             ["--ro-bind", str(ws), "/workspace"],
             [captured[i:i + 3] for i in range(len(captured) - 2)],
+        )
+        self.assertIn(
+            ["--seccomp", "3"],
+            [captured[i:i + 2] for i in range(len(captured) - 1)],
+        )
+        import hashlib
+        self.assertTrue(self.seccomp_capture.is_file())
+        self.assertEqual(
+            hashlib.sha256(self.seccomp_capture.read_bytes()).hexdigest(),
+            "a08945a651b03020a43f59d754312458f90900d30a9754e6721608fd00ead060",
         )
         sep_idx = captured.index("--")
         self.assertEqual(captured[sep_idx + 1], "/run/wm-sandbox")

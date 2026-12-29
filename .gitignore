@@ -15,3 +15,6 @@ gate-lite/.venv/
 
 # Export / share staging
 /MANDALA_OS_SHARE/
+
+# Rust native build artifacts
+/gate-lite/rust/*/target/

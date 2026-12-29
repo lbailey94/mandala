@@ -3,7 +3,7 @@
   "sandbox_class": "bwrap-landlock",
   "source_repository": "lbailey94/mandala",
   "source_path": "gate-lite/runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock",
-  "sha256": "96896e97fd2e25ac58e14ee2906338c2be2f50ed4bbab633947ba60ca1692841",
+  "sha256": "72f00c02e08f5f2a3a777b91892a7ec04dd17a9f7fe4f39505f9e82ab955b1ee",
   "receipt_package": "continuity-receipt==0.5.0",
   "dependencies": {
     "bwrap": "e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71",
@@ -13,7 +13,9 @@
   "kernel_features": {
     "user_mount_net_pid_namespaces": true,
     "isolated_tmpfs_tmp": true,
-    "landlock_abi": 8
+    "landlock_abi": 8,
+    "seccomp_bpf": true,
+    "seccomp_profile_sha256": "a08945a651b03020a43f59d754312458f90900d30a9754e6721608fd00ead060"
   },
   "publication_status": "local qualified defense-in-depth Bubblewrap + Landlock ABI 8 profile"
 }

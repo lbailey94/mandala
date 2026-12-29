@@ -1,0 +1,16 @@
+[package]
+name = "gate_lite_mldsa87_fips204"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fips204 = { version = "0.5.0", default-features = false, features = ["default-rng", "ml-dsa-87"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
