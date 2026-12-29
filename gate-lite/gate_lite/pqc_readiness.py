@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ctypes
 import hashlib
 import hmac
 import importlib
@@ -27,6 +28,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
@@ -316,6 +318,89 @@ def _probe_cryptography() -> dict[str, Any]:
         }
 
 
+FIPS204_PROVIDER_NAME = "fips204-0.5.0"
+_FIPS204_SEED_BYTES = 32
+_FIPS204_CRATE_DIR = Path(__file__).resolve().parents[1] / "rust" / "mldsa87_fips204"
+_FIPS204_LIB_PATH = _FIPS204_CRATE_DIR / "target" / "release" / "libgate_lite_mldsa87_fips204.so"
+_FIPS204_LIB_CACHE: ctypes.CDLL | None = None
+
+
+def _load_fips204_lib(*, auto_build: bool = True) -> ctypes.CDLL | None:
+    """Load the offline Rust `fips204` 0.5.0 ML-DSA-87 shared library."""
+    global _FIPS204_LIB_CACHE
+    if _FIPS204_LIB_CACHE is not None:
+        return _FIPS204_LIB_CACHE
+    if not _FIPS204_LIB_PATH.is_file() and auto_build and _FIPS204_CRATE_DIR.is_dir():
+        cargo = shutil.which("cargo")
+        if cargo:
+            subprocess.run(
+                [cargo, "build", "--release", "--offline"],
+                cwd=str(_FIPS204_CRATE_DIR),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+    if not _FIPS204_LIB_PATH.is_file():
+        return None
+    lib = ctypes.CDLL(str(_FIPS204_LIB_PATH))
+    lib.gate_lite_mldsa87_keygen.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.gate_lite_mldsa87_keygen.restype = ctypes.c_int
+    lib.gate_lite_mldsa87_keygen_from_seed.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.gate_lite_mldsa87_keygen_from_seed.restype = ctypes.c_int
+    lib.gate_lite_mldsa87_sign_with_sk.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.gate_lite_mldsa87_sign_with_sk.restype = ctypes.c_int
+    lib.gate_lite_mldsa87_sign_with_seed.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.gate_lite_mldsa87_sign_with_seed.restype = ctypes.c_int
+    lib.gate_lite_mldsa87_verify.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.gate_lite_mldsa87_verify.restype = ctypes.c_int
+    _FIPS204_LIB_CACHE = lib
+    return lib
+
+
+def _probe_fips204() -> dict[str, Any]:
+    try:
+        lib = _load_fips204_lib(auto_build=False)
+        available = lib is not None
+        return {
+            "available": available,
+            "ml_dsa_87": available,
+            "provider": FIPS204_PROVIDER_NAME if available else None,
+            "reason": "loaded" if available else "native_lib_not_built",
+        }
+    except OSError as exc:
+        return {
+            "available": False,
+            "ml_dsa_87": False,
+            "provider": None,
+            "reason": f"load_failed:{type(exc).__name__}",
+        }
+
+
 def probe_pqc_backends() -> dict[str, Any]:
     """Probe host PQC and classical cryptographic backends honestly.
 
@@ -325,6 +410,7 @@ def probe_pqc_backends() -> dict[str, Any]:
     oqs_info = _probe_oqs()
     pqcrypto_info = _probe_pqcrypto()
     openssl_info = _probe_openssl()
+    fips204_info = _probe_fips204()
     crypto_info = _probe_cryptography()
 
     kem_runtime = bool(
@@ -336,6 +422,7 @@ def probe_pqc_backends() -> dict[str, Any]:
         oqs_info.get("ml_dsa_87")
         or pqcrypto_info.get("ml_dsa_87")
         or openssl_info.get("ml_dsa_87")
+        or fips204_info.get("ml_dsa_87")
     )
     classical_ready = bool(
         crypto_info.get("available")
@@ -355,6 +442,7 @@ def probe_pqc_backends() -> dict[str, Any]:
         "oqs": oqs_info,
         "pqcrypto": pqcrypto_info,
         "openssl": openssl_info,
+        "fips204": fips204_info,
         "cryptography": crypto_info,
         "fips_203_ml_kem_1024_runtime": kem_runtime,
         "fips_204_ml_dsa_87_runtime": dsa_runtime,
@@ -498,6 +586,131 @@ class UnavailableMLDSA87Provider:
 
     def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
         raise PQCBackendUnavailableError("ML-DSA-87 backend is unavailable on this host")
+
+
+def _is_mock_provider_tag(tag: Any) -> bool:
+    if not isinstance(tag, str) or not tag.strip():
+        return True
+    lower = tag.strip().lower()
+    return any(tok in lower for tok in ("mock", "test-only", "unavailable"))
+
+
+class Fips204MlDsa87Provider:
+    """Real offline NIST FIPS 204 ML-DSA-87 provider backed by Rust `fips204 = "0.5.0"`."""
+
+    name: str = FIPS204_PROVIDER_NAME
+    is_fips_validated: bool = True
+
+    def __init__(self, *, auto_build: bool = True) -> None:
+        self._auto_build = auto_build
+
+    def _lib(self) -> ctypes.CDLL:
+        lib = _load_fips204_lib(auto_build=self._auto_build)
+        if lib is None:
+            raise PQCBackendUnavailableError(
+                f"Offline {FIPS204_PROVIDER_NAME} native library is unavailable at {_FIPS204_LIB_PATH}"
+            )
+        return lib
+
+    def is_available(self) -> bool:
+        try:
+            return _load_fips204_lib(auto_build=self._auto_build) is not None
+        except OSError:
+            return False
+
+    def keygen(self) -> tuple[bytes, bytes]:
+        lib = self._lib()
+        pk_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.public_key_bytes)()
+        sk_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.secret_key_bytes)()
+        rc = lib.gate_lite_mldsa87_keygen(pk_buf, sk_buf)
+        if rc != 0:
+            raise PQCReadinessError(f"fips204 keygen failed with code {rc}")
+        return bytes(pk_buf), bytes(sk_buf)
+
+    def keygen_from_seed(self, seed: bytes) -> tuple[bytes, bytes]:
+        raw_seed = _require_bytes_exact(seed, _FIPS204_SEED_BYTES, "ML-DSA-87 seed", forbid_all_zero=False)
+        lib = self._lib()
+        seed_buf = (ctypes.c_ubyte * _FIPS204_SEED_BYTES).from_buffer_copy(raw_seed)
+        pk_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.public_key_bytes)()
+        sk_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.secret_key_bytes)()
+        rc = lib.gate_lite_mldsa87_keygen_from_seed(seed_buf, _FIPS204_SEED_BYTES, pk_buf, sk_buf)
+        if rc != 0:
+            raise PQCReadinessError(f"fips204 keygen_from_seed failed with code {rc}")
+        return bytes(pk_buf), bytes(sk_buf)
+
+    def derive_public_key(self, seed: bytes) -> bytes:
+        pk, _ = self.keygen_from_seed(seed)
+        return pk
+
+    def sign(self, secret_key: bytes, message: bytes) -> bytes:
+        raw_sk = validate_ml_dsa_87_artifact("sk", secret_key)
+        if not isinstance(message, (bytes, bytearray)):
+            raise PQCValidationError("message must be bytes")
+        raw_msg = bytes(message)
+        lib = self._lib()
+        sk_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.secret_key_bytes).from_buffer_copy(raw_sk)
+        msg_buf = (ctypes.c_ubyte * len(raw_msg)).from_buffer_copy(raw_msg) if raw_msg else None
+        sig_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.signature_bytes)()
+        rc = lib.gate_lite_mldsa87_sign_with_sk(
+            sk_buf, len(raw_sk), msg_buf, len(raw_msg), sig_buf
+        )
+        if rc != 0:
+            raise PQCReadinessError(f"fips204 sign failed with code {rc}")
+        return bytes(sig_buf)
+
+    def sign_with_seed(self, seed: bytes, message: bytes) -> bytes:
+        raw_seed = _require_bytes_exact(seed, _FIPS204_SEED_BYTES, "ML-DSA-87 seed", forbid_all_zero=False)
+        if not isinstance(message, (bytes, bytearray)):
+            raise PQCValidationError("message must be bytes")
+        raw_msg = bytes(message)
+        lib = self._lib()
+        seed_buf = (ctypes.c_ubyte * _FIPS204_SEED_BYTES).from_buffer_copy(raw_seed)
+        msg_buf = (ctypes.c_ubyte * len(raw_msg)).from_buffer_copy(raw_msg) if raw_msg else None
+        sig_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.signature_bytes)()
+        rc = lib.gate_lite_mldsa87_sign_with_seed(
+            seed_buf, len(raw_seed), msg_buf, len(raw_msg), sig_buf
+        )
+        if rc != 0:
+            raise PQCReadinessError(f"fips204 sign_with_seed failed with code {rc}")
+        return bytes(sig_buf)
+
+    def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
+        try:
+            raw_pk = validate_ml_dsa_87_artifact("pk", public_key)
+            raw_sig = validate_ml_dsa_87_artifact("sig", signature)
+        except PQCValidationError:
+            return False
+        if not isinstance(message, (bytes, bytearray)):
+            return False
+        raw_msg = bytes(message)
+        lib = self._lib()
+        pk_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.public_key_bytes).from_buffer_copy(raw_pk)
+        msg_buf = (ctypes.c_ubyte * len(raw_msg)).from_buffer_copy(raw_msg) if raw_msg else None
+        sig_buf = (ctypes.c_ubyte * ML_DSA_87_SPEC.signature_bytes).from_buffer_copy(raw_sig)
+        return bool(
+            lib.gate_lite_mldsa87_verify(
+                pk_buf, len(raw_pk), msg_buf, len(raw_msg), sig_buf, len(raw_sig)
+            )
+            == 1
+        )
+
+
+class Fips204ScittMlDsa87Provider:
+    """Adapter exposing `Fips204MlDsa87Provider` under `continuity_receipt.mldsa87.MlDsa87Provider`."""
+
+    name: str = FIPS204_PROVIDER_NAME
+
+    def __init__(self, backend: Fips204MlDsa87Provider | None = None) -> None:
+        self._backend = backend if backend is not None else Fips204MlDsa87Provider()
+
+    def derive_public_key(self, seed: bytes) -> bytes:
+        return self._backend.derive_public_key(seed)
+
+    def sign(self, seed: bytes, message: bytes) -> bytes:
+        return self._backend.sign_with_seed(seed, message)
+
+    def verify(self, public_key: bytes, message: bytes, signature: bytes) -> bool:
+        return self._backend.verify(public_key, message, signature)
 
 
 @dataclass(frozen=True)
@@ -658,6 +871,7 @@ def sign_dual_readiness(
     pq_public_key: bytes | None = None,
     pq_provider: MLDSA87Provider | None = None,
     require_pq: bool = True,
+    require_real_pq: bool = False,
     domain: str = "gate-lite-dual-readiness-v1",
     classical_algorithm: str = CLASSICAL_SIGNING_ALGORITHM,
     pq_algorithm: str = PQ_SIGNING_ALGORITHM,
@@ -665,7 +879,8 @@ def sign_dual_readiness(
     """Sign `message` under the dual-signing readiness transcript.
 
     Fails closed with `PQCBackendUnavailableError` when `require_pq=True` and
-    no ML-DSA-87 provider is available, and fails closed with
+    no ML-DSA-87 provider is available, when `require_real_pq=True` and a mock
+    or non-FIPS-204 provider is supplied, and fails closed with
     `PQCAlgorithmDowngradeError` on any algorithm downgrade.
     """
     if not isinstance(message, (bytes, bytearray)):
@@ -676,13 +891,20 @@ def sign_dual_readiness(
     sk_ed = _normalize_ed25519_private_key(ed25519_private_key)
     pk_ed_bytes = _normalize_ed25519_public_bytes(sk_ed.public_key())
 
+    effective_require_pq = bool(require_pq or require_real_pq)
     provider: MLDSA87Provider = pq_provider if pq_provider is not None else UnavailableMLDSA87Provider()
     pq_available = bool(provider.is_available())
 
-    if require_pq and not pq_available:
+    if effective_require_pq and not pq_available:
         raise PQCBackendUnavailableError(
             f"ML-DSA-87 backend {getattr(provider, 'name', 'unknown')!r} is unavailable while require_pq=True"
         )
+    if require_real_pq:
+        prov_name = getattr(provider, "name", "unknown")
+        if _is_mock_provider_tag(prov_name) or not bool(getattr(provider, "is_fips_validated", False)):
+            raise PQCBackendUnavailableError(
+                f"Mock or non-FIPS ML-DSA-87 provider {prov_name!r} rejected while require_real_pq=True"
+            )
 
     if pq_available:
         validated_pq_pk = validate_ml_dsa_87_artifact("pk", pq_public_key, algorithm=pq_algorithm)
@@ -726,7 +948,7 @@ def sign_dual_readiness(
         domain=domain,
         classical_algorithm=classical_algorithm,
         pq_algorithm=pq_algorithm,
-        require_pq=bool(require_pq),
+        require_pq=effective_require_pq,
         transcript_sha384=transcript_bytes.hex(),
         classical_public_key_b64=_b64_encode(pk_ed_bytes),
         classical_signature_b64=_b64_encode(cl_sig),
@@ -761,6 +983,7 @@ def verify_dual_readiness(
     expected_pq_public_key: bytes | None = None,
     pq_provider: MLDSA87Provider | None = None,
     require_pq: bool = True,
+    require_real_pq: bool = False,
 ) -> DualVerificationResult:
     """Verify a `DualSigningEnvelope` fail-closed.
 
@@ -813,7 +1036,7 @@ def verify_dual_readiness(
         if not hmac.compare_digest(cl_pk_bytes, exp_cl_pk):
             return _fail_verification("classical_public_key_mismatch")
 
-    effective_require_pq = bool(require_pq or env.require_pq)
+    effective_require_pq = bool(require_pq or require_real_pq or env.require_pq)
     has_pq_fields = env.pq_public_key_b64 is not None and env.pq_signature_b64 is not None
     partial_pq_fields = (env.pq_public_key_b64 is None) != (env.pq_signature_b64 is None)
     if partial_pq_fields:
@@ -821,6 +1044,9 @@ def verify_dual_readiness(
 
     if effective_require_pq and not has_pq_fields:
         return _fail_verification("pq_signature_missing_when_required")
+
+    if require_real_pq and _is_mock_provider_tag(env.pq_backend):
+        return _fail_verification(f"mock_pq_backend_rejected:{env.pq_backend}")
 
     pq_pk_bytes: bytes | None = None
     pq_sig_bytes: bytes | None = None
@@ -900,6 +1126,14 @@ def verify_dual_readiness(
             classical_verified=True,
             pq_verified=False,
         )
+    if require_real_pq:
+        prov_name = getattr(provider, "name", "unknown")
+        if _is_mock_provider_tag(prov_name) or not bool(getattr(provider, "is_fips_validated", False)):
+            return _fail_verification(
+                f"mock_pq_provider_rejected:{prov_name}",
+                classical_verified=True,
+                pq_verified=False,
+            )
 
     try:
         pq_ok = bool(provider.verify(pq_pk_bytes or b"", signing_input, pq_sig_bytes or b""))

@@ -82,9 +82,12 @@ class TestPqcReadiness(unittest.TestCase):
             probe["oqs"]["ml_dsa_87"]
             or probe["pqcrypto"]["ml_dsa_87"]
             or probe["openssl"]["ml_dsa_87"]
+            or probe["fips204"]["ml_dsa_87"]
         )
         self.assertIs(probe["fips_203_ml_kem_1024_runtime"], expected_kem)
         self.assertIs(probe["fips_204_ml_dsa_87_runtime"], expected_dsa)
+        self.assertTrue(probe["fips204"]["available"])
+        self.assertEqual(probe["fips204"]["provider"], pqc.FIPS204_PROVIDER_NAME)
         if not expected_kem and not expected_dsa:
             self.assertEqual(probe["security_status"], pqc.PROBE_STATUS_CLASSICAL_ONLY)
 
@@ -285,6 +288,128 @@ class TestPqcReadiness(unittest.TestCase):
         tampered_cl = env.to_dict()
         tampered_cl["classical_signature_b64"] = base64.b64encode(bytes(cl_sig)).decode("ascii")
         self.assertFalse(pqc.verify_dual_readiness(msg, tampered_cl, pq_provider=provider))
+
+    def test_real_fips204_mldsa87_sign_verify_1bit_tamper_and_reject_mock(self) -> None:
+        import socket
+
+        real_provider = pqc.Fips204MlDsa87Provider()
+        self.assertTrue(real_provider.is_available())
+        self.assertEqual(real_provider.name, "fips204-0.5.0")
+        self.assertTrue(real_provider.is_fips_validated)
+
+        ed_sk = Ed25519PrivateKey.generate()
+        ed_pk = ed_sk.public_key()
+        seed = b"\x42" * 32
+        pq_pk, pq_sk = real_provider.keygen_from_seed(seed)
+        self.assertEqual(pq_pk, real_provider.derive_public_key(seed))
+        self.assertEqual(len(pq_pk), pqc.ML_DSA_87_SPEC.public_key_bytes)
+        self.assertEqual(len(pq_sk), pqc.ML_DSA_87_SPEC.secret_key_bytes)
+        msg = b"gate-lite-real-fips204-payload"
+
+        # Zero network calls allowed during sign/verify
+        with patch.object(socket, "socket", side_effect=AssertionError("network call forbidden")):
+            env = pqc.sign_dual_readiness(
+                msg,
+                ed25519_private_key=ed_sk,
+                pq_secret_key=pq_sk,
+                pq_public_key=pq_pk,
+                pq_provider=real_provider,
+                require_pq=True,
+                require_real_pq=True,
+            )
+            self.assertEqual(env.security_status, pqc.STATUS_DUAL_NATIVE_BACKEND)
+            self.assertEqual(env.pq_backend, "fips204-0.5.0")
+
+            ok = pqc.verify_dual_readiness(
+                msg,
+                env.to_dict(),
+                expected_ed25519_public_key=ed_pk,
+                expected_pq_public_key=pq_pk,
+                pq_provider=real_provider,
+                require_pq=True,
+                require_real_pq=True,
+            )
+            self.assertTrue(ok.verified)
+            self.assertTrue(ok.classical_verified)
+            self.assertTrue(ok.pq_verified)
+            self.assertEqual(ok.security_status, pqc.STATUS_DUAL_NATIVE_BACKEND)
+
+            # 1-bit tamper in ML-DSA-87 signature must fail closed
+            pq_sig = bytearray(base64.b64decode(env.pq_signature_b64 or ""))
+            pq_sig[len(pq_sig) // 2] ^= 0x01
+            tampered_sig = env.to_dict()
+            tampered_sig["pq_signature_b64"] = base64.b64encode(bytes(pq_sig)).decode("ascii")
+            bad_sig = pqc.verify_dual_readiness(
+                msg,
+                tampered_sig,
+                expected_ed25519_public_key=ed_pk,
+                expected_pq_public_key=pq_pk,
+                pq_provider=real_provider,
+                require_pq=True,
+                require_real_pq=True,
+            )
+            self.assertFalse(bad_sig.verified)
+            self.assertFalse(bad_sig.pq_verified)
+            self.assertEqual(bad_sig.reason, "pq_signature_invalid")
+
+            # 1-bit tamper in message must fail closed
+            bad_msg = pqc.verify_dual_readiness(
+                b"gate-lite-real-fips204-payloae",
+                env.to_dict(),
+                pq_provider=real_provider,
+                require_pq=True,
+                require_real_pq=True,
+            )
+            self.assertFalse(bad_msg.verified)
+
+            # SCITT adapter roundtrip + 1-bit tamper rejection
+            scitt_prov = pqc.Fips204ScittMlDsa87Provider(real_provider)
+            scitt_sig = scitt_prov.sign(seed, msg)
+            self.assertTrue(scitt_prov.verify(pq_pk, msg, scitt_sig))
+            tampered_scitt = bytearray(scitt_sig)
+            tampered_scitt[0] ^= 0x01
+            self.assertFalse(scitt_prov.verify(pq_pk, msg, bytes(tampered_scitt)))
+
+        # Reject mock provider tags when real mode is required
+        mock_prov = _MockMLDSA87Provider()
+        mock_pk, mock_sk = _MockMLDSA87Provider.keypair()
+        with self.assertRaises(pqc.PQCBackendUnavailableError):
+            pqc.sign_dual_readiness(
+                msg,
+                ed25519_private_key=ed_sk,
+                pq_secret_key=mock_sk,
+                pq_public_key=mock_pk,
+                pq_provider=mock_prov,
+                require_pq=True,
+                require_real_pq=True,
+            )
+        mock_env = pqc.sign_dual_readiness(
+            msg,
+            ed25519_private_key=ed_sk,
+            pq_secret_key=mock_sk,
+            pq_public_key=mock_pk,
+            pq_provider=mock_prov,
+            require_pq=True,
+        )
+        rejected_mock_env = pqc.verify_dual_readiness(
+            msg,
+            mock_env,
+            pq_provider=real_provider,
+            require_pq=True,
+            require_real_pq=True,
+        )
+        self.assertFalse(rejected_mock_env.verified)
+        self.assertIn("mock_pq_backend_rejected", rejected_mock_env.reason)
+
+        rejected_mock_prov = pqc.verify_dual_readiness(
+            msg,
+            env,
+            pq_provider=mock_prov,
+            require_pq=True,
+            require_real_pq=True,
+        )
+        self.assertFalse(rejected_mock_prov.verified)
+        self.assertIn("mock_pq_provider_rejected", rejected_mock_prov.reason)
 
 
 if __name__ == "__main__":

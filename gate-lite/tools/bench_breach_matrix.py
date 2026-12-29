@@ -14,7 +14,7 @@ synthetic canary fixtures ONLY (zero real secrets, zero destructive exploits):
   B4  Non-destructive kernel-boundary surface probe (Frappe analog):
       bwrap-landlock-v1 (shared kernel) vs. firecracker-snap-v1 (guest kernel)
   B5  Sunset, revocation & fork finality (Smithery analog):
-      scitt.supersession.v1 (real Ed25519 + labeled mock ML-DSA-87), PACMI T10
+      scitt.supersession.v1 (real Ed25519 + real offline fips204-0.5.0 ML-DSA-87), PACMI T10
       .ns3s binding, and Rust stiefel_ns3s v3 tombstone codec tests
 
 Run with `gate-lite/.venv/bin/python tools/bench_breach_matrix.py --out-dir ...`
@@ -1128,10 +1128,16 @@ def run_b4() -> dict[str, Any]:
 
 def run_b5() -> dict[str, Any]:
     script = r"""
-import json, sys, time
+import copy, json, os, socket, sys, time
+from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from continuity_receipt import mldsa87, scitt_supersession as ss
 from continuity_receipt import keys as cr_keys, pacmi, canon
+
+gate_lite_root = os.environ.get("GATE_LITE_ROOT")
+if gate_lite_root and gate_lite_root not in sys.path:
+    sys.path.insert(0, gate_lite_root)
+from gate_lite.pqc_readiness import Fips204MlDsa87Provider, Fips204ScittMlDsa87Provider
 
 t0 = time.perf_counter()
 out = {}
@@ -1201,33 +1207,60 @@ out["ed25519"] = {
     "cycle_errors": cycle_res.errors,
 }
 
-# 2. ML-DSA-87 (alg=-50, AKP) parity check (explicitly mock provider in Python)
-mp = mldsa87.DeterministicMockMlDsa87Provider()
-seed = b"\x42" * 32
-mpk = mp.derive_public_key(seed)
-mkid = mldsa87.mldsa87_kid_from_pubkey(mpk)
-ms1 = ss.emit_supersession_statement(
-    ss.build_supersession_payload(
-        statement_id="pq-1", domain="smithery.pq",
-        claim={"status": "active"}, valid_from=1000, tx_time=1000
-    ),
-    seed, mldsa87_public_key=mpk, mldsa87_provider=mp,
-)
-ms2 = ss.emit_supersession_statement(
-    ss.build_supersession_payload(
-        statement_id="pq-2", domain="smithery.pq",
-        claim={"status": "revoked"}, valid_from=2000, tx_time=2000,
-        relation="revokes", target_id="pq-1",
-    ),
-    seed, mldsa87_public_key=mpk, mldsa87_provider=mp,
-)
-m_res = ss.verify_supersession_chain(
-    [ms1, ms2], public_keys_by_kid={mkid: mpk}, trusted_issuers={mkid}, mldsa87_provider=mp
-)
-out["mldsa87_mock_parity"] = {
-    "provider": "DeterministicMockMlDsa87Provider",
-    "valid": m_res.valid,
+# 2. ML-DSA-87 (alg=-50, AKP) real offline fips204 0.5.0 provider (zero network calls)
+_orig_socket = socket.socket
+def _no_network(*args, **kwargs):
+    raise RuntimeError("network_call_forbidden_in_b5_mldsa87")
+socket.socket = _no_network
+try:
+    real_pq = Fips204MlDsa87Provider()
+    mp = Fips204ScittMlDsa87Provider(real_pq)
+    seed = b"\x42" * 32
+    mpk, msk = real_pq.keygen_from_seed(seed)
+    mkid = mldsa87.mldsa87_kid_from_pubkey(mpk)
+    ms1 = ss.emit_supersession_statement(
+        ss.build_supersession_payload(
+            statement_id="pq-1", domain="smithery.pq",
+            claim={"status": "active"}, valid_from=1000, tx_time=1000
+        ),
+        seed, mldsa87_public_key=mpk, mldsa87_provider=mp,
+    )
+    ms2 = ss.emit_supersession_statement(
+        ss.build_supersession_payload(
+            statement_id="pq-2", domain="smithery.pq",
+            claim={"status": "revoked"}, valid_from=2000, tx_time=2000,
+            relation="revokes", target_id="pq-1",
+        ),
+        seed, mldsa87_public_key=mpk, mldsa87_provider=mp,
+    )
+    m_res = ss.verify_supersession_chain(
+        [ms1, ms2], public_keys_by_kid={mkid: mpk}, trusted_issuers={mkid}, mldsa87_provider=mp
+    )
+
+    # Direct sign + verify + 1-bit tamper rejection
+    test_msg = b"b5-fips204-mldsa87-canary"
+    raw_sig = real_pq.sign(msk, test_msg)
+    direct_valid = real_pq.verify(mpk, test_msg, raw_sig)
+    bad_sig = bytearray(raw_sig)
+    bad_sig[len(bad_sig) // 2] ^= 0x01
+    tamper_rejected = not real_pq.verify(mpk, test_msg, bytes(bad_sig))
+
+    # SCITT COSE_Sign1 1-bit signature tamper rejection
+    ms2_tampered = bytearray(ms2)
+    ms2_tampered[-100] ^= 0x01
+    tamper_chain_res = ss.verify_supersession_chain(
+        [ms1, bytes(ms2_tampered)], public_keys_by_kid={mkid: mpk}, trusted_issuers={mkid}, mldsa87_provider=mp
+    )
+finally:
+    socket.socket = _orig_socket
+
+out["mldsa87_fips204"] = {
+    "provider": mp.name,
+    "valid": bool(m_res.valid and direct_valid),
     "errors": m_res.errors,
+    "tamper_rejected": tamper_rejected,
+    "scitt_tamper_rejected": (not tamper_chain_res.valid),
+    "zero_network": True,
 }
 
 # 3. Verify PACMI T10 .ns3s binding mismatch detection
@@ -1237,8 +1270,11 @@ out["wall_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 print(json.dumps(out))
 """
     t0 = time.perf_counter()
+    env = os.environ.copy()
+    env["GATE_LITE_ROOT"] = str(ROOT)
     proc = subprocess.run(
         ["/usr/bin/python3", "-c", script],
+        env=env,
         capture_output=True,
         text=True,
         timeout=15,
@@ -1278,7 +1314,11 @@ print(json.dumps(out))
         and len(ed["post_revocation_amend_errors"]) > 0
         and any("fork" in e for e in ed["fork_errors"])
         and len(ed["cycle_errors"]) > 0
-        and data["mldsa87_mock_parity"]["valid"] is True
+        and data["mldsa87_fips204"]["provider"] == "fips204-0.5.0"
+        and data["mldsa87_fips204"]["valid"] is True
+        and data["mldsa87_fips204"]["tamper_rejected"] is True
+        and data["mldsa87_fips204"]["scitt_tamper_rejected"] is True
+        and data["mldsa87_fips204"]["zero_network"] is True
         and (not ns3s_res["ran"] or ns3s_res["exit_code"] == 0)
     )
     data["pass"] = passed
@@ -1379,6 +1419,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         return "\n".join(lines)
     ed = b5["ed25519"]
     ns = b5["rust_stiefel_ns3s_tests"]
+    pq = b5["mldsa87_fips204"]
     lines += [
         "",
         "## B5 — Sunset, Revocation & Fork Finality (Smithery analog)",
@@ -1389,7 +1430,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
         f"- **Post-revocation amend errors:** `{ed['post_revocation_amend_errors']}`",
         f"- **Conflicting fork errors:** `{ed['fork_errors']}`",
         f"- **Cycle errors:** `{ed['cycle_errors']}`",
-        f"- **`ML-DSA-87` (`alg=-50`, `DeterministicMockMlDsa87Provider`):** valid=`{b5['mldsa87_mock_parity']['valid']}`",
+        f"- **`ML-DSA-87` (`alg=-50`, `{pq['provider']}`):** valid=`{pq['valid']}`, tamper_rejected=`{pq['tamper_rejected']}`, scitt_tamper_rejected=`{pq['scitt_tamper_rejected']}`, zero_network=`{pq['zero_network']}`",
         f"- **Rust `stiefel_ns3s` v3 tombstone tests:** ran=`{ns['ran']}`, exit=`{ns.get('exit_code')}`, `{ns.get('wall_ms')} ms` (`{ns.get('summary')}`)",
         "",
     ]
