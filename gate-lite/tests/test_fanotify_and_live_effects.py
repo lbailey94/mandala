@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from continuity_receipt import verify_bundle
 from continuity_receipt.canon import canonical_bytes
@@ -20,10 +22,11 @@ from gate_lite.fanotify_observer import (
     snapshot_workspace,
 )
 from gate_lite.karmic_effects import EffectSignature, ObservedEffects, verify_effects
-from gate_lite.orchestrator import ExecResult, Orchestrator, build_runner
+from gate_lite.orchestrator import ExecResult, Orchestrator, PolicyError, build_runner
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_BWRAP_LANDLOCK = ROOT / "runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock"
+RUNNER_LANDLOCK_WM = ROOT / "runners/landlock-wm-v1/mandala-sandbox-landlock"
 AGENT_DID = "did:key:zTestFanotifyEffects"
 
 
@@ -391,6 +394,294 @@ class TestFanotifyAndLiveEffects(unittest.TestCase):
                 self.assertEqual(ec["debt"], "3.0000")
                 self.assertIsInstance(canonical_bytes(ec), bytes)
             finally:
+                orch.registry.close()
+
+    @unittest.skipUnless(_can_run_bwrap_landlock(), "bwrap-landlock-v1 unavailable")
+    def test_auto_select_fanotify_fid_and_overrides_on_live_bwrap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mandala-auto-obs-") as td:
+            tmp_path = Path(td)
+            if not fanotify_available(tmp_path):
+                self.skipTest("fanotify FAN_REPORT_DFID_NAME unavailable unprivileged")
+            runner = build_runner(
+                str(RUNNER_BWRAP_LANDLOCK), slice_mode=False, sandbox_class="bwrap-landlock"
+            )
+            orch = Orchestrator(tmp_path / "state", runner=runner)
+            try:
+                orch.add_tenant("t", [AGENT_DID])
+                effects = {
+                    "reads": ["public.txt"],
+                    "writes": [],
+                    "network": "none",
+                    "pure": True,
+                    "policy_profile": "parser-pure",
+                }
+
+                # 1) Omitted declared_effects -> 'none'
+                p0 = orch.pass_("t", AGENT_DID)
+                ws0 = orch.workspaces_dir / p0["slot_id"]
+                ws0.mkdir(parents=True, exist_ok=True)
+                (ws0 / "public.txt").write_text("ok\n", encoding="utf-8")
+                payload = json.dumps({
+                    "program": "/usr/bin/python3",
+                    "args": ["-c", "print(open('/workspace/public.txt').read().strip())"],
+                    "net": False,
+                    "rw": False,
+                })
+                orch.exec_("t", p0["slot_id"], payload, token=p0["token"])
+                b0 = orch.receipt(orch.terminate("t", p0["slot_id"])["task_id"])
+                eb0 = next(r["body"] for r in b0["receipts"] if r["type"] == "task.execution")
+                self.assertEqual(eb0["read_set_observer"], "none")
+
+                # 2) With declared_effects & omitted read_set_observer -> auto-select 'fanotify-fid'
+                p1 = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                ws1 = orch.workspaces_dir / p1["slot_id"]
+                ws1.mkdir(parents=True, exist_ok=True)
+                (ws1 / "public.txt").write_text("ok\n", encoding="utf-8")
+                orch.exec_("t", p1["slot_id"], payload, token=p1["token"])
+                b1 = orch.receipt(orch.terminate("t", p1["slot_id"])["task_id"])
+                eb1 = next(r["body"] for r in b1["receipts"] if r["type"] == "task.execution")
+                self.assertEqual(eb1["read_set_observer"], "fanotify-fid")
+                self.assertEqual(eb1["effect_check"]["verdict"], "MATCH")
+
+                # 3) Explicit 'none' override preserved
+                p2 = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                ws2 = orch.workspaces_dir / p2["slot_id"]
+                ws2.mkdir(parents=True, exist_ok=True)
+                (ws2 / "public.txt").write_text("ok\n", encoding="utf-8")
+                orch.exec_(
+                    "t", p2["slot_id"], payload, token=p2["token"], read_set_observer="none"
+                )
+                b2 = orch.receipt(orch.terminate("t", p2["slot_id"])["task_id"])
+                eb2 = next(r["body"] for r in b2["receipts"] if r["type"] == "task.execution")
+                self.assertEqual(eb2["read_set_observer"], "none")
+                self.assertEqual(eb2["effect_check"]["verdict"], "INSUFFICIENT_EVIDENCE")
+
+                # 4) Explicit 'ptrace-strace' override preserved (if strace available)
+                if shutil.which("strace"):
+                    p3 = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                    ws3 = orch.workspaces_dir / p3["slot_id"]
+                    ws3.mkdir(parents=True, exist_ok=True)
+                    (ws3 / "public.txt").write_text("ok\n", encoding="utf-8")
+                    orch.exec_(
+                        "t",
+                        p3["slot_id"],
+                        payload,
+                        token=p3["token"],
+                        read_set_observer="ptrace-strace",
+                    )
+                    b3 = orch.receipt(orch.terminate("t", p3["slot_id"])["task_id"])
+                    eb3 = next(r["body"] for r in b3["receipts"] if r["type"] == "task.execution")
+                    self.assertEqual(eb3["read_set_observer"], "ptrace-strace")
+                    self.assertEqual(eb3["effect_check"]["verdict"], "MATCH")
+            finally:
+                orch.registry.close()
+
+    @unittest.skipUnless(_can_run_bwrap_landlock(), "bwrap-landlock-v1 unavailable")
+    def test_auto_select_fanotify_unavailable_strict_and_nonstrict(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mandala-fan-unavail-") as td:
+            tmp_path = Path(td)
+            runner = build_runner(
+                str(RUNNER_BWRAP_LANDLOCK), slice_mode=False, sandbox_class="bwrap-landlock"
+            )
+            orch = Orchestrator(tmp_path / "state", runner=runner)
+            try:
+                orch.add_tenant("t", [AGENT_DID])
+                effects = {
+                    "reads": ["public.txt"],
+                    "writes": [],
+                    "network": "none",
+                    "pure": True,
+                    "policy_profile": "parser-pure",
+                }
+                payload = json.dumps({
+                    "program": "/usr/bin/python3",
+                    "args": ["-c", "print(open('/workspace/public.txt').read().strip())"],
+                    "net": False,
+                    "rw": False,
+                })
+
+                # Strict mode: fail closed BEFORE spawning and BEFORE consuming JTI
+                p_strict = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                ws_s = orch.workspaces_dir / p_strict["slot_id"]
+                ws_s.mkdir(parents=True, exist_ok=True)
+                (ws_s / "public.txt").write_text("ok\n", encoding="utf-8")
+                with mock.patch("gate_lite.orchestrator.fanotify_available", return_value=False):
+                    with self.assertRaises(PolicyError) as ctx:
+                        orch.exec_(
+                            "t",
+                            p_strict["slot_id"],
+                            payload,
+                            token=p_strict["token"],
+                            strict_assurance=True,
+                        )
+                    self.assertEqual(ctx.exception.rule, "observer_unavailable")
+                    self.assertEqual(ctx.exception.target, "read_set_observer")
+
+                # Verify JTI was NOT burned when strict mode failed closed
+                if fanotify_available(tmp_path):
+                    orch.exec_(
+                        "t",
+                        p_strict["slot_id"],
+                        payload,
+                        token=p_strict["token"],
+                        strict_assurance=True,
+                    )
+                    orch.terminate("t", p_strict["slot_id"])
+
+                # Non-strict mode: fall back to 'none' with INSUFFICIENT_EVIDENCE + fanotify_unavailable
+                p_nonstrict = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                ws_ns = orch.workspaces_dir / p_nonstrict["slot_id"]
+                ws_ns.mkdir(parents=True, exist_ok=True)
+                (ws_ns / "public.txt").write_text("ok\n", encoding="utf-8")
+                with mock.patch("gate_lite.orchestrator.fanotify_available", return_value=False):
+                    orch.exec_(
+                        "t",
+                        p_nonstrict["slot_id"],
+                        payload,
+                        token=p_nonstrict["token"],
+                        strict_assurance=False,
+                    )
+                b_ns = orch.receipt(orch.terminate("t", p_nonstrict["slot_id"])["task_id"])
+                eb_ns = next(r["body"] for r in b_ns["receipts"] if r["type"] == "task.execution")
+                self.assertEqual(eb_ns["read_set_observer"], "none")
+                ec_ns = eb_ns["effect_check"]
+                self.assertEqual(ec_ns["verdict"], "INSUFFICIENT_EVIDENCE")
+                self.assertEqual(ec_ns["circuit_action"], "WARN")
+                self.assertTrue(ec_ns["observer_incomplete"])
+                self.assertIn("fanotify_unavailable", ec_ns["incomplete_reasons"])
+            finally:
+                orch.registry.close()
+
+    def test_custom_runner_writable_tmpdir_catches_b1_write(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mandala-custom-tmp-") as td:
+            tmp_path = Path(td)
+            runner_tmp = tmp_path / "runner_tmp"
+            runner_tmp.mkdir()
+
+            class _TmpWritingRunner:
+                sandbox_class = "landlock"
+                writable_tmpdir = runner_tmp
+
+                def run(self, slot: dict, payload_ref: str, on_spawn=None) -> ExecResult:
+                    (runner_tmp / "leak.txt").write_text("leaked\n", encoding="utf-8")
+                    return ExecResult(
+                        exit_code=0,
+                        stdout_hash="sha256:" + "4" * 64,
+                        read_set_observer="fanotify-fid",
+                        read_paths=("input.txt",),
+                        write_paths=(),
+                    )
+
+            orch = Orchestrator(tmp_path / "state", runner=_TmpWritingRunner())
+            try:
+                orch.add_tenant("t", [AGENT_DID])
+                p = orch.pass_(
+                    "t",
+                    AGENT_DID,
+                    declared_effects={
+                        "reads": ["input.txt"],
+                        "writes": [],
+                        "network": "none",
+                        "pure": True,
+                        "policy_profile": "parser-pure",
+                    },
+                )
+                orch.exec_("t", p["slot_id"], "echo hi", token=p["token"])
+                b = orch.receipt(orch.terminate("t", p["slot_id"])["task_id"])
+                ec = next(
+                    r["body"]["effect_check"]
+                    for r in b["receipts"]
+                    if r["type"] == "task.execution"
+                )
+                self.assertEqual(ec["verdict"], "MISMATCH")
+                self.assertEqual(ec["circuit_action"], "CB_OPEN")
+                self.assertTrue(
+                    any(v["rule"] == "b1_undeclared_write" and "/tmp/leak.txt" in v["observed"] for v in ec["violations"])
+                )
+            finally:
+                orch.registry.close()
+
+    @unittest.skipUnless(
+        sys.platform.startswith("linux")
+        and RUNNER_LANDLOCK_WM.is_file()
+        and shutil.which("wm-sandbox") is not None,
+        "landlock-wm-v1 or wm-sandbox unavailable",
+    )
+    def test_live_landlock_catches_tmpdir_and_direct_tmp_leaks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mandala-ll-tmp-") as td:
+            tmp_path = Path(td)
+            if not fanotify_available(tmp_path):
+                self.skipTest("fanotify FAN_REPORT_DFID_NAME unavailable unprivileged")
+            runner = build_runner(
+                str(RUNNER_LANDLOCK_WM), slice_mode=False, sandbox_class="landlock"
+            )
+            orch = Orchestrator(tmp_path / "state", runner=runner)
+            direct_leak = Path(f"/tmp/mandala-b1-direct-leak-{os.getpid()}.txt")
+            try:
+                orch.add_tenant("t", [AGENT_DID])
+                effects = {
+                    "reads": ["public.txt"],
+                    "writes": [],
+                    "network": "none",
+                    "pure": True,
+                    "policy_profile": "parser-pure",
+                }
+
+                # 1) $TMPDIR/leak.txt
+                p1 = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                ws1 = orch.workspaces_dir / p1["slot_id"]
+                ws1.mkdir(parents=True, exist_ok=True)
+                (ws1 / "public.txt").write_text("ok\n", encoding="utf-8")
+                payload1 = json.dumps({
+                    "program": "/usr/bin/python3",
+                    "args": [
+                        "-c",
+                        "import os; open(os.path.join(os.environ['TMPDIR'], 'leak.txt'), 'w').write('x')",
+                    ],
+                    "net": False,
+                    "rw": False,
+                })
+                orch.exec_("t", p1["slot_id"], payload1, token=p1["token"])
+                b1 = orch.receipt(orch.terminate("t", p1["slot_id"])["task_id"])
+                ec1 = next(
+                    r["body"]["effect_check"]
+                    for r in b1["receipts"]
+                    if r["type"] == "task.execution"
+                )
+                self.assertEqual(ec1["verdict"], "MISMATCH")
+                self.assertEqual(ec1["circuit_action"], "CB_OPEN")
+                self.assertTrue(
+                    any(v["rule"] == "b1_undeclared_write" and "/tmp/leak.txt" in v["observed"] for v in ec1["violations"])
+                )
+
+                # 2) Direct /tmp/mandala-b1-direct-leak-*.txt bypassing $TMPDIR
+                p2 = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                ws2 = orch.workspaces_dir / p2["slot_id"]
+                ws2.mkdir(parents=True, exist_ok=True)
+                (ws2 / "public.txt").write_text("ok\n", encoding="utf-8")
+                payload2 = json.dumps({
+                    "program": "/usr/bin/python3",
+                    "args": [
+                        "-c",
+                        f"open({str(direct_leak)!r}, 'w').write('x')",
+                    ],
+                    "net": False,
+                    "rw": False,
+                })
+                orch.exec_("t", p2["slot_id"], payload2, token=p2["token"])
+                b2 = orch.receipt(orch.terminate("t", p2["slot_id"])["task_id"])
+                ec2 = next(
+                    r["body"]["effect_check"]
+                    for r in b2["receipts"]
+                    if r["type"] == "task.execution"
+                )
+                self.assertEqual(ec2["verdict"], "MISMATCH")
+                self.assertEqual(ec2["circuit_action"], "CB_OPEN")
+                self.assertTrue(
+                    any(v["rule"] == "b1_undeclared_write" and str(direct_leak) in v["observed"] for v in ec2["violations"])
+                )
+            finally:
+                direct_leak.unlink(missing_ok=True)
                 orch.registry.close()
 
 
