@@ -97,3 +97,31 @@ All three observed arms produced identical `read_set_sha256` (`sha256:2a33f30a21
 | `Orchestrator.exec_` (`auto_fanotify_effects`) | 7 | 98.95 | 118.40 | **+36.06 ms** (1.57x) |
 
 Tree-walk marking and pre/post workspace snapshotting dominate overhead on larger workspaces (`+36.06 ms` at 101 files / 51 dirs, vs `+4.20 ms` on a single-directory workspace).
+
+## 6. Repo-Scale Optimization & v3 Benchmark (1,501 Files / 133 Dirs)
+
+Evidence JSON: [scaling_e2e_v3.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/evidence/bench-2026-12-29-breach-matrix/scaling_e2e_v3.json)
+Script: [bench_scaling_e2e_v3.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/tools/bench_scaling_e2e_v3.py)
+
+### Optimizations Implemented (Fail-Closed)
+1. **`os.scandir` iterative traversal** in `FanotifyObserver._mark_tree()` and `snapshot_workspace()`:
+   - Eliminates `os.walk` + per-file `Path()` / `lstat()` / `relative_to()` / `resolve()` overhead.
+   - Preserves symlink safety via `follow_symlinks=False` (`entry.is_dir(follow_symlinks=False)` and `entry.stat(follow_symlinks=False)`), preventing symlink directory loops or outside-workspace traversal.
+2. **Post-exec `snapshot_workspace` skip when `fanotify-fid` is complete** in `Orchestrator.exec_`:
+   - Skips the redundant post-exec `snapshot_workspace(ws_dir)` only when `result.read_set_observer == "fanotify-fid"`, `not result.observer_incomplete`, and `not result.incomplete_reasons` (`overflow=False` and `new_dir_race=False`).
+   - Keeps `before_snap` and ALWAYS runs `after_snap` + `diff_workspace_snapshots` on `fanotify_overflow`, `fanotify_new_dir_race`, `observer_incomplete=True`, observer fallback to `"none"`, `ptrace-strace`, or non-fanotify runners.
+3. **Sequential observer reuse evaluation (`FanotifyObserver.reset_for_next_run()`)**:
+   - Implemented `FanotifyObserver.reset_for_next_run()` (`0.0026 ms` p50 on 133 dirs): drains any inter-run events, clears `_read_rels`/`_write_rels`/`events_count`/`new_dir_race`, and **fails closed** (`returns False`) if `fd < 0` or `overflow` occurred before or during inter-run draining.
+   - **Why `Orchestrator` keeps per-run `FanotifyObserver` by default**: `Orchestrator` has no `close()` lifecycle method, so caching open `fanotify` fds per slot would retain `RLIMIT_NOFILE` fds and `fs.fanotify.max_user_marks` watches on un-terminated slots, while saving `0 ms` on single-exec slots and only `~8 ms` on multi-exec slots after `os.scandir`. Long-lived worker loops with explicit observer lifecycles can call `reset_for_next_run()` directly.
+
+### Before vs. After Latency (p50 ms)
+
+| Scale Tier | Metric | Before | After | Speedup / Delta |
+| --- | --- | ---: | ---: | ---: |
+| **101 files / 51 dirs** | `FanotifyObserver(walk_subdirs=True)` | 7.16 ms | **2.64 ms** | 2.71x faster |
+| **101 files / 51 dirs** | `snapshot_workspace(ws)` | 8.68 ms | **1.27 ms** | 6.83x faster |
+| **101 files / 51 dirs** | `Orchestrator.exec_` overhead (`auto_fanotify` vs `none`) | +36.06 ms (1.57x) | **-6.12 ms (0.92x)** | Within noise floor |
+| **1,501 files / 133 dirs** | `FanotifyObserver(walk_subdirs=True)` | 19.31 ms | **8.13 ms** | 2.38x faster |
+| **1,501 files / 133 dirs** | `FanotifyObserver.reset_for_next_run()` | — | **0.0026 ms** | Inter-run drain + reset |
+| **1,501 files / 133 dirs** | `snapshot_workspace(ws)` | 110.64 ms | **10.64 ms** | **10.40x faster** |
+| **1,501 files / 133 dirs** | `Orchestrator.exec_` overhead (`auto_fanotify` vs `none`) | +315.22 ms (5.27x) | **+26.83 ms (1.52x)** | **11.75x less overhead** |

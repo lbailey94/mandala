@@ -2779,8 +2779,15 @@ class Orchestrator:
                         self._active_runs_by_tenant.pop(tenant_id, None)
 
         if track_fs_delta:
-            after_snap = snapshot_workspace(ws_dir)
-            snap_writes = set(diff_workspace_snapshots(before_snap, after_snap))
+            fanotify_complete = (
+                getattr(result, "read_set_observer", None) == "fanotify-fid"
+                and not getattr(result, "observer_incomplete", False)
+                and not getattr(result, "incomplete_reasons", ())
+            )
+            snap_writes: set[str] = set()
+            if not fanotify_complete:
+                after_snap = snapshot_workspace(ws_dir)
+                snap_writes.update(diff_workspace_snapshots(before_snap, after_snap))
             if runner_tmpdir is not None:
                 after_runner_tmp_snap = snapshot_workspace(runner_tmpdir)
                 snap_writes.update(
