@@ -110,7 +110,7 @@ TOOLS = [
                 },
                 "read_set_observer": {
                     "type": "string",
-                    "enum": ["none", "ptrace-strace", "fanotify-fid"],
+                    "enum": ["none", "ptrace-strace", "fanotify-fid", "ebpf-tetragon"],
                     "description": "optional read-set observer mode",
                 },
                 "strict_assurance": {

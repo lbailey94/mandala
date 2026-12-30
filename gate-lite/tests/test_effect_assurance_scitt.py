@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from pathlib import Path
 
@@ -22,7 +23,17 @@ except ImportError:  # pragma: no cover
 
 DECL_SHA = "sha256:" + "a" * 64
 CHAIN_HEAD = "sha256:" + "b" * 64
-CPR_SCHEMA_DIR = Path("/home/lucas/Desktop/front burner/repos/continuity-receipt/schema")
+
+
+def _resolve_cpr_schema_dir() -> Path:
+    override = os.environ.get("CONTINUITY_RECEIPT_SCHEMA_DIR")
+    if override:
+        return Path(override).expanduser()
+    sibling = Path(__file__).resolve().parents[3] / "continuity-receipt" / "schema"
+    return sibling
+
+
+CPR_SCHEMA_DIR = _resolve_cpr_schema_dir()
 
 
 def _match_ec() -> dict:

@@ -206,8 +206,8 @@ def main(argv=None) -> int:
     exec_cmd.add_argument(
         "--read-set-observer",
         default=None,
-        choices=("none", "ptrace-strace", "fanotify-fid"),
-        help="optional read-set observer mode (none, ptrace-strace, fanotify-fid)",
+        choices=("none", "ptrace-strace", "fanotify-fid", "ebpf-tetragon"),
+        help="optional read-set observer mode (none, ptrace-strace, fanotify-fid, ebpf-tetragon)",
     )
     exec_cmd.add_argument(
         "--strict-assurance",
