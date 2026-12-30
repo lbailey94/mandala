@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Empirical $0 benchmark of read-set observers on this Linux host.
 
-Probes real unprivileged capabilities and measures p50/p95 overhead for:
-  1. `plain` (`bwrap-landlock-v1`, observer=none)
+Probes real unprivileged capabilities and measures p50/p95/min/max overhead for:
+  1. `none` (`bwrap-landlock-v1`, observer=none)
   2. `ptrace-strace` (outer `strace -f -e trace=openat,openat2`)
-  3. `fanotify` (`FAN_CLASS_NOTIF` / `FAN_REPORT_FID` unprivileged syscall probe)
-  4. `seccomp-unotify` (`SECCOMP_RET_USER_NOTIF` + `NEW_LISTENER` probe on `openat`)
+  3. `seccomp-unotify` (`SECCOMP_RET_USER_NOTIF` + `NEW_LISTENER` wrapping `bwrap-landlock-v1`
+     in both `continue` and `addfd` modes)
+  4. `fanotify` (`FAN_CLASS_NOTIF` / `FAN_REPORT_FID` / `FAN_REPORT_DFID_NAME` capability
+     probes + end-to-end `FAN_MARK_INODE` + `FAN_EVENT_ON_CHILD` benchmark)
   5. `ebpf-tetragon` (binary, daemon, `bpftool`, `bpftrace`, `unprivileged_bpf_disabled`)
 
 Writes machine-readable JSON to:
@@ -14,9 +16,6 @@ Writes machine-readable JSON to:
 from __future__ import annotations
 
 import argparse
-import ctypes
-import ctypes.util
-import errno
 import json
 import os
 import platform
@@ -27,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,19 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from gate_lite.read_set import build_strace_argv, make_trace_tempfile, summarize_trace_file  # noqa: E402
+from gate_lite.read_set import (  # noqa: E402
+    build_strace_argv,
+    compute_read_set_commitment,
+    make_trace_tempfile,
+    summarize_trace_file,
+)
+from tools.read_set_observers_proto import (  # noqa: E402
+    FanotifyDfidObserver,
+    build_openat_unotify_bpf,
+    install_seccomp_unotify,
+    probe_fanotify_capabilities,
+    serve_seccomp_unotify,
+)
 
 RUNNER_BWRAP_LANDLOCK = ROOT / "runners/bwrap-landlock-v1/mandala-sandbox-bwrap-landlock"
 DEFAULT_OUT = ROOT / "evidence/bench-2026-12-29-breach-matrix/read_set_observers.json"
@@ -61,6 +73,17 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(s[lo] + (s[hi] - s[lo]) * frac, 2)
 
 
+def _stats_ms(samples: list[float]) -> dict[str, Any]:
+    if not samples:
+        return {"p50_ms": None, "p95_ms": None, "min_ms": None, "max_ms": None}
+    return {
+        "p50_ms": round(statistics.median(samples), 2),
+        "p95_ms": _percentile(samples, 95),
+        "min_ms": round(min(samples), 2),
+        "max_ms": round(max(samples), 2),
+    }
+
+
 def _cap_eff() -> str | None:
     try:
         for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
@@ -71,177 +94,23 @@ def _cap_eff() -> str | None:
     return None
 
 
-def probe_fanotify() -> dict[str, Any]:
-    libc_name = ctypes.util.find_library("c") or "libc.so.6"
-    libc = ctypes.CDLL(libc_name, use_errno=True)
-    # Linux fanotify constants (uapi/linux/fanotify.h)
-    FAN_CLASS_NOTIF = 0x00000000
-    FAN_CLOEXEC = 0x00000001
-    FAN_NONBLOCK = 0x00000002
-    FAN_REPORT_FID = 0x00000200
-    FAN_REPORT_DFID_NAME = 0x00000C00
-    O_RDONLY = os.O_RDONLY
+def _sha256_workspace_relpaths(ws: Path, relpaths: set[str]) -> tuple[int, str]:
+    import hashlib
 
-    results: dict[str, Any] = {}
-    for label, flags in (
-        ("FAN_CLASS_NOTIF", FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK),
-        ("FAN_REPORT_FID", FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_CLOEXEC | FAN_NONBLOCK),
-        ("FAN_REPORT_DFID_NAME", FAN_CLASS_NOTIF | FAN_REPORT_DFID_NAME | FAN_CLOEXEC | FAN_NONBLOCK),
-    ):
-        ctypes.set_errno(0)
-        fd = libc.fanotify_init(flags, O_RDONLY)
-        if fd >= 0:
-            os.close(fd)
-            results[label] = {"permitted": True, "errno": 0, "error": None}
-        else:
-            err = ctypes.get_errno()
-            results[label] = {
-                "permitted": False,
-                "errno": err,
-                "error": errno.errorcode.get(err, str(err)),
+    entries: list[dict[str, Any]] = []
+    for rel in sorted(relpaths):
+        p = (ws / rel).resolve()
+        if ws.resolve() not in p.parents or not p.is_file():
+            continue
+        data = p.read_bytes()
+        entries.append(
+            {
+                "relpath": rel,
+                "sha256": f"sha256:{hashlib.sha256(data).hexdigest()}",
+                "bytes": len(data),
             }
-
-    any_ok = any(v["permitted"] for v in results.values())
-    return {
-        "observer": "fanotify",
-        "unprivileged_available": any_ok,
-        "requires_cap_sys_admin": not any_ok,
-        "ptrace_scope_compatible": True,
-        "probes": results,
-    }
-
-
-def _bpf_stmt(code: int, k: int) -> bytes:
-    return struct.pack("HBBI", code, 0, 0, k)
-
-
-def _bpf_jump(code: int, k: int, jt: int, jf: int) -> bytes:
-    return struct.pack("HBBI", code, jt, jf, k)
-
-
-class _SockFprog(ctypes.Structure):
-    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
-
-
-def probe_seccomp_unotify(iters: int = 50) -> dict[str, Any]:
-    """Probe unprivileged `SECCOMP_RET_USER_NOTIF` + `NEW_LISTENER` in a child process."""
-    if platform.machine() not in ("x86_64", "AMD64"):
-        return {
-            "observer": "seccomp-unotify",
-            "unprivileged_available": False,
-            "ptrace_scope_compatible": True,
-            "reason": f"probe implemented for x86_64 only (host={platform.machine()})",
-        }
-
-    # Constants from linux/seccomp.h, linux/filter.h, linux/prctl.h
-    SYS_seccomp = 317
-    SECCOMP_SET_MODE_FILTER = 1
-    SECCOMP_FILTER_FLAG_NEW_LISTENER = 1 << 3
-    PR_SET_NO_NEW_PRIVS = 38
-    AUDIT_ARCH_X86_64 = 0xC000003E
-    NR_openat = 257
-
-    BPF_LD = 0x00
-    BPF_W = 0x00
-    BPF_ABS = 0x20
-    BPF_JMP = 0x05
-    BPF_JEQ = 0x10
-    BPF_K = 0x00
-    BPF_RET = 0x06
-    SECCOMP_RET_ALLOW = 0x7FFF0000
-    SECCOMP_RET_USER_NOTIF = 0x7FC00000
-
-    # seccomp_data: nr (offset 0), arch (offset 4)
-    prog = b"".join(
-        [
-            _bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 4),  # load arch
-            _bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
-            _bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-            _bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 0),  # load syscall nr
-            _bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, NR_openat, 0, 1),
-            _bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
-            _bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        ]
-    )
-
-    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
-    # Run the probe inside an isolated subprocess using a Unix socketpair + SCM_RIGHTS
-    # to pass the listener fd back to the parent, testing whether an unprivileged user
-    # can install a USER_NOTIF listener and measure per-openat overhead.
-    s_parent, s_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    t_setup_0 = time.perf_counter_ns()
-    pid = os.fork()
-    if pid == 0:
-        s_parent.close()
-        try:
-            rc = libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
-            if rc != 0:
-                err = ctypes.get_errno()
-                s_child.send(json.dumps({"ok": False, "stage": "prctl_nnp", "errno": err}).encode())
-                os._exit(2)
-            buf = ctypes.create_string_buffer(prog, len(prog))
-            fprog = _SockFprog(len(prog) // 8, ctypes.cast(buf, ctypes.c_void_p))
-            ctypes.set_errno(0)
-            listener_fd = libc.syscall(
-                SYS_seccomp,
-                SECCOMP_SET_MODE_FILTER,
-                SECCOMP_FILTER_FLAG_NEW_LISTENER,
-                ctypes.byref(fprog),
-            )
-            if listener_fd < 0:
-                err = ctypes.get_errno()
-                s_child.send(json.dumps({"ok": False, "stage": "seccomp_new_listener", "errno": err}).encode())
-                os._exit(3)
-            # Send listener fd back via SCM_RIGHTS
-            s_child.sendmsg([b"OK"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", listener_fd))])
-            os.close(listener_fd)
-            # Wait for parent to acknowledge readiness, then perform `iters` openat calls
-            s_child.recv(16)
-            os._exit(0)
-        except Exception as exc:
-            try:
-                s_child.send(json.dumps({"ok": False, "stage": "child_exc", "error": str(exc)}).encode())
-            except Exception:
-                pass
-            os._exit(4)
-        finally:
-            s_child.close()
-
-    s_child.close()
-    try:
-        msg, ancdata, _flags, _addr = s_parent.recvmsg(256, socket.CMSG_SPACE(struct.calcsize("i")))
-        setup_ms = (time.perf_counter_ns() - t_setup_0) / 1_000_000.0
-        listener_fd = None
-        for cmsg_level, cmsg_type, cmsg_data in ancdata:
-            if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
-                listener_fd = struct.unpack("i", cmsg_data[:4])[0]
-        if listener_fd is None:
-            info = json.loads(msg.decode("utf-8", errors="replace") or "{}")
-            os.waitpid(pid, 0)
-            return {
-                "observer": "seccomp-unotify",
-                "unprivileged_available": False,
-                "ptrace_scope_compatible": True,
-                "detail": info,
-            }
-        os.close(listener_fd)
-        s_parent.send(b"GO")
-        _, status = os.waitpid(pid, 0)
-        return {
-            "observer": "seccomp-unotify",
-            "unprivileged_available": True,
-            "requires_cap_sys_admin": False,
-            "ptrace_scope_compatible": True,
-            "setup_probe_ms": round(setup_ms, 2),
-            "child_exit_status": os.waitstatus_to_exitcode(status),
-            "note": (
-                "SECCOMP_FILTER_FLAG_NEW_LISTENER succeeds unprivileged with PR_SET_NO_NEW_PRIVS=1; "
-                "viable zero-ptrace replacement for strace if paired with a supervisor notif loop "
-                "(requires careful pidfd_getfd / /proc/<pid>/mem path reads and handles TOCTOU)."
-            ),
-        }
-    finally:
-        s_parent.close()
+        )
+    return len(entries), compute_read_set_commitment(entries)
 
 
 def probe_ebpf_tetragon() -> dict[str, Any]:
@@ -286,13 +155,220 @@ def probe_ebpf_tetragon() -> dict[str, Any]:
         "bpftool_error": bpftool_err,
         "bpftrace_installed": bpftrace_bin is not None,
         "tracefs_readable": tracing_readable,
-        "daemon_running": bool(shutil.which("pgrep") and subprocess.run(
-            ["pgrep", "-x", "tetragon"], capture_output=True, check=False
-        ).returncode == 0),
+        "daemon_running": bool(
+            shutil.which("pgrep")
+            and subprocess.run(["pgrep", "-x", "tetragon"], capture_output=True, check=False).returncode == 0
+        ),
     }
 
 
-def bench_plain_and_strace(iters: int) -> tuple[dict[str, Any], dict[str, Any]]:
+def _run_seccomp_unotify_once(
+    base_argv: list[str],
+    ws: Path,
+    *,
+    mode: str,
+) -> tuple[float, dict[str, Any]]:
+    s_parent, s_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    bpf = build_openat_unotify_bpf(trap_openat2=True)
+    t0 = time.perf_counter_ns()
+    pid = os.fork()
+    if pid == 0:
+        s_parent.close()
+        try:
+            lfd = install_seccomp_unotify(bpf)
+            s_child.sendmsg([b"OK"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", lfd))])
+            os.close(lfd)
+            s_child.recv(16)
+            s_child.close()
+            # Redirect stdout/stderr to /dev/null so runner output stays quiet
+            devnull = os.open(os.devnull, os.O_RDWR)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            os.close(devnull)
+            os.execv(base_argv[0], base_argv)
+        except Exception:
+            os._exit(127)
+        os._exit(127)
+
+    s_child.close()
+    try:
+        msg, anc, _flags, _addr = s_parent.recvmsg(256, socket.CMSG_SPACE(struct.calcsize("i")))
+        lfd = None
+        for cmsg_level, cmsg_type, cmsg_data in anc:
+            if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                lfd = struct.unpack("i", cmsg_data[:4])[0]
+        if lfd is None:
+            os.waitpid(pid, 0)
+            raise RuntimeError(f"seccomp listener fd not received: {msg!r}")
+
+        res_box: dict[str, Any] = {}
+
+        def _serve() -> None:
+            res_box.update(serve_seccomp_unotify(lfd, mode=mode, host_workspace=ws))
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        s_parent.send(b"GO")
+        s_parent.close()
+        _, status = os.waitpid(pid, 0)
+        t.join(timeout=10.0)
+        os.close(lfd)
+        elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        res_box["exit_code"] = os.waitstatus_to_exitcode(status)
+        return elapsed_ms, res_box
+    finally:
+        try:
+            s_parent.close()
+        except OSError:
+            pass
+
+
+def bench_seccomp_unotify(
+    base_argv: list[str],
+    ws: Path,
+    *,
+    iters: int,
+    plain_p50: float,
+) -> dict[str, Any]:
+    if platform.machine() not in ("x86_64", "AMD64"):
+        return {
+            "observer": "seccomp-unotify",
+            "unprivileged_available": False,
+            "ptrace_scope_compatible": True,
+            "reason": f"prototype implemented for x86_64 only (host={platform.machine()})",
+        }
+
+    modes_out: dict[str, Any] = {}
+    for mode in ("continue", "addfd"):
+        # Warmup
+        _run_seccomp_unotify_once(base_argv, ws, mode=mode)
+        samples: list[float] = []
+        last_res: dict[str, Any] = {}
+        all_notif_us: list[float] = []
+        for _ in range(iters):
+            ms, res = _run_seccomp_unotify_once(base_argv, ws, mode=mode)
+            samples.append(ms)
+            last_res = res
+            all_notif_us.extend(res.get("per_notif_us") or [])
+
+        st = _stats_ms(samples)
+        p50 = st["p50_ms"]
+        delta_p50 = round(p50 - plain_p50, 2) if p50 is not None else None
+        ratio_p50 = round(p50 / plain_p50, 2) if (p50 is not None and plain_p50 > 0) else None
+
+        ws_rels: set[str] = set()
+        for ev in last_res.get("observed") or []:
+            p = ev.get("path") or ""
+            if p.startswith("/workspace/") and not ev.get("write_only"):
+                rel = os.path.normpath(p[len("/workspace/") :])
+                if rel not in (".", "") and not rel.startswith(".."):
+                    ws_rels.add(rel)
+        rs_count, rs_sha = _sha256_workspace_relpaths(ws, ws_rels)
+
+        modes_out[mode] = {
+            "iters": iters,
+            **st,
+            "overhead_p50_ms": delta_p50,
+            "overhead_ratio": ratio_p50,
+            "meets_h3_under_10ms": (delta_p50 is not None and delta_p50 < 10.0),
+            "notif_count": last_res.get("notif_count"),
+            "addfd_count": last_res.get("addfd_count"),
+            "continue_count": last_res.get("continue_count"),
+            "id_invalid_count": last_res.get("id_invalid_count"),
+            "mem_errors": last_res.get("mem_errors"),
+            "per_notif_p50_us": round(statistics.median(all_notif_us), 2) if all_notif_us else None,
+            "per_notif_p95_us": _percentile(all_notif_us, 95) if all_notif_us else None,
+            "sample_read_set_count": rs_count,
+            "sample_read_set_sha256": rs_sha,
+            "samples_ms": [round(x, 2) for x in samples],
+        }
+
+    cont = modes_out["continue"]
+    return {
+        "observer": "seccomp-unotify",
+        "unprivileged_available": True,
+        "requires_cap_sys_admin": False,
+        "ptrace_scope_compatible_notif_loop": True,
+        "ptrace_scope_2_blocks_proc_mem_read": True,
+        "p50_ms": cont["p50_ms"],
+        "p95_ms": cont["p95_ms"],
+        "min_ms": cont["min_ms"],
+        "max_ms": cont["max_ms"],
+        "overhead_p50_ms": cont["overhead_p50_ms"],
+        "overhead_ratio": cont["overhead_ratio"],
+        "meets_h3_under_10ms": cont["meets_h3_under_10ms"],
+        "modes": modes_out,
+        "note": (
+            "SECCOMP_FILTER_FLAG_NEW_LISTENER + NOTIF_RECV/SEND/ADDFD do not use ptrace, "
+            "but reading pathname pointers via process_vm_readv or /proc/<pid>/mem uses "
+            "PTRACE_MODE_ATTACH_REALCREDS and is blocked with EPERM at kernel.yama.ptrace_scope=2."
+        ),
+    }
+
+
+def bench_fanotify(
+    base_argv: list[str],
+    ws: Path,
+    *,
+    iters: int,
+    plain_p50: float,
+) -> dict[str, Any]:
+    cap_info = probe_fanotify_capabilities(sample_dir=ws)
+    dfid_ok = bool((cap_info.get("probes") or {}).get("FAN_REPORT_DFID_NAME", {}).get("permitted"))
+    inode_ok = bool((cap_info.get("mark_probes") or {}).get("FAN_MARK_INODE", {}).get("permitted"))
+    if not (dfid_ok and inode_ok):
+        return cap_info
+
+    # Warmup
+    obs = FanotifyDfidObserver(ws)
+    subprocess.run(base_argv, capture_output=True, text=True, timeout=15, check=False)
+    obs.drain_events()
+    obs.close()
+
+    samples: list[float] = []
+    last_rels: set[str] = set()
+    last_events_count = 0
+    for _ in range(iters):
+        obs = FanotifyDfidObserver(ws)
+        try:
+            t0 = time.perf_counter_ns()
+            subprocess.run(base_argv, capture_output=True, text=True, timeout=15, check=False)
+            events = obs.drain_events()
+            samples.append((time.perf_counter_ns() - t0) / 1_000_000.0)
+            last_events_count = len(events)
+            last_rels = {e["relpath"] for e in events if e.get("relpath")}
+        finally:
+            obs.close()
+
+    st = _stats_ms(samples)
+    p50 = st["p50_ms"]
+    delta_p50 = round(p50 - plain_p50, 2) if p50 is not None else None
+    ratio_p50 = round(p50 / plain_p50, 2) if (p50 is not None and plain_p50 > 0) else None
+    rs_count, rs_sha = _sha256_workspace_relpaths(ws, last_rels)
+
+    cap_info.update(
+        {
+            "iters": iters,
+            **st,
+            "overhead_p50_ms": delta_p50,
+            "overhead_ratio": ratio_p50,
+            "meets_h3_under_10ms": (delta_p50 is not None and delta_p50 < 10.0),
+            "sample_events_count": last_events_count,
+            "sample_read_set_count": rs_count,
+            "sample_read_set_sha256": rs_sha,
+            "samples_ms": [round(x, 2) for x in samples],
+            "note": (
+                "FAN_REPORT_DFID_NAME + FAN_MARK_INODE + FAN_EVENT_ON_CHILD works unprivileged "
+                "and is immune to ptrace_scope=2, but FAN_MARK_MOUNT/FILESYSTEM and "
+                "open_by_handle_at return EPERM unprivileged; directory tree must be walked "
+                "explicitly, events are async (pid=0 across PID namespaces, subject to queue overflow)."
+            ),
+        }
+    )
+    return cap_info
+
+
+def bench_all_observers(iters: int = 7) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="mandala-obs-bench-") as td:
         ws = Path(td)
         (ws / "public.txt").write_text("PUBLIC-OK\n", encoding="utf-8")
@@ -310,7 +386,7 @@ def bench_plain_and_strace(iters: int) -> tuple[dict[str, Any], dict[str, Any]]:
         )
         base_argv = [str(RUNNER_BWRAP_LANDLOCK), "--exec", env_json]
 
-        # Warmup
+        # Warmup plain
         subprocess.run(base_argv, capture_output=True, text=True, timeout=15, check=False)
 
         plain_ms: list[float] = []
@@ -339,18 +415,17 @@ def bench_plain_and_strace(iters: int) -> tuple[dict[str, Any], dict[str, Any]]:
                 finally:
                     tf.unlink(missing_ok=True)
 
-        plain_p50 = round(statistics.median(plain_ms), 2)
-        plain_p95 = _percentile(plain_ms, 95)
-        strace_p50 = round(statistics.median(strace_ms), 2) if strace_ms else None
-        strace_p95 = _percentile(strace_ms, 95) if strace_ms else None
+        plain_st = _stats_ms(plain_ms)
+        plain_p50 = plain_st["p50_ms"] or 0.0
+        strace_st = _stats_ms(strace_ms)
+        strace_p50 = strace_st["p50_ms"]
         delta_p50 = round(strace_p50 - plain_p50, 2) if strace_p50 is not None else None
         ratio_p50 = round(strace_p50 / plain_p50, 2) if (strace_p50 is not None and plain_p50 > 0) else None
 
         plain_res = {
             "observer": "none",
             "iters": iters,
-            "p50_ms": plain_p50,
-            "p95_ms": plain_p95,
+            **plain_st,
             "overhead_ms": 0.0,
             "samples_ms": [round(x, 2) for x in plain_ms],
         }
@@ -360,8 +435,7 @@ def bench_plain_and_strace(iters: int) -> tuple[dict[str, Any], dict[str, Any]]:
             "ptrace_scope_compatible": True,
             "requires_ptrace_scope_max": 1,
             "iters": iters,
-            "p50_ms": strace_p50,
-            "p95_ms": strace_p95,
+            **strace_st,
             "overhead_p50_ms": delta_p50,
             "overhead_ratio": ratio_p50,
             "meets_h3_under_10ms": (delta_p50 is not None and delta_p50 < 10.0),
@@ -369,7 +443,16 @@ def bench_plain_and_strace(iters: int) -> tuple[dict[str, Any], dict[str, Any]]:
             "sample_read_set_sha256": last_summary.get("read_set_sha256"),
             "samples_ms": [round(x, 2) for x in strace_ms],
         }
-        return plain_res, strace_res
+
+        seccomp_res = bench_seccomp_unotify(base_argv, ws, iters=iters, plain_p50=plain_p50)
+        fanotify_res = bench_fanotify(base_argv, ws, iters=iters, plain_p50=plain_p50)
+
+        return {
+            "none": plain_res,
+            "ptrace-strace": strace_res,
+            "fanotify": fanotify_res,
+            "seccomp-unotify": seccomp_res,
+        }
 
 
 def run_all(out_path: Path, iters: int = 7) -> dict[str, Any]:
@@ -377,44 +460,59 @@ def run_all(out_path: Path, iters: int = 7) -> dict[str, Any]:
     ptrace_scope = int(ptrace_scope_raw) if ptrace_scope_raw and ptrace_scope_raw.isdigit() else ptrace_scope_raw
     lsm_raw = _read_sysctl("/sys/kernel/security/lsm")
 
-    plain_res, strace_res = bench_plain_and_strace(iters=iters)
-    fanotify_res = probe_fanotify()
-    seccomp_res = probe_seccomp_unotify()
+    obs = bench_all_observers(iters=iters)
     ebpf_res = probe_ebpf_tetragon()
+    obs["ebpf-tetragon"] = ebpf_res
 
-    h3_met = bool(strace_res.get("meets_h3_under_10ms"))
-    seccomp_avail = bool(seccomp_res.get("unprivileged_available"))
+    strace_res = obs["ptrace-strace"]
+    seccomp_res = obs["seccomp-unotify"]
+    fanotify_res = obs["fanotify"]
 
-    fanotify_fid_ok = bool(
-        (fanotify_res.get("probes") or {}).get("FAN_REPORT_FID", {}).get("permitted")
-    )
+    ptrace_scope_2_analysis = {
+        "host_ptrace_scope_observed": ptrace_scope,
+        "ptrace_strace_at_scope_2": {
+            "works_unprivileged": False,
+            "failure_errno": "EPERM",
+            "reason": "Yama ptrace_scope=2 (YAMA_SCOPE_CAPABILITY) requires CAP_SYS_PTRACE for ptrace attach.",
+        },
+        "seccomp_unotify_at_scope_2": {
+            "filter_and_notif_loop_works_unprivileged": True,
+            "proc_mem_and_process_vm_readv_works_unprivileged": False,
+            "failure_errno": "EPERM",
+            "reason": (
+                "SECCOMP_SET_MODE_FILTER + NOTIF_RECV/SEND/ADDFD do not use ptrace, but "
+                "reading child pathname memory via process_vm_readv or /proc/<pid>/mem "
+                "calls ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS), which Yama "
+                "ptrace_scope=2 denies without CAP_SYS_PTRACE (PR_SET_PTRACER only applies at scope=1)."
+            ),
+        },
+        "fanotify_dfid_name_at_scope_2": {
+            "works_unprivileged": True,
+            "limitations": [
+                "FAN_MARK_MOUNT and FAN_MARK_FILESYSTEM return EPERM unprivileged (CAP_SYS_ADMIN required).",
+                "open_by_handle_at returns EPERM unprivileged (CAP_DAC_READ_SEARCH required).",
+                "FAN_MARK_INODE + FAN_EVENT_ON_CHILD is single-directory-level (must walk subdirs).",
+                "Async notification only (no synchronous gate; pid=0 across PID namespaces; queue overflow drops).",
+            ],
+        },
+    }
+
     recommendation = {
         "h3_target_overhead_ms": 10.0,
-        "ptrace_strace_meets_h3": h3_met,
+        "ptrace_strace_meets_h3": bool(strace_res.get("meets_h3_under_10ms")),
+        "seccomp_unotify_meets_h3": bool(seccomp_res.get("meets_h3_under_10ms")),
+        "fanotify_dfid_meets_h3": bool(fanotify_res.get("meets_h3_under_10ms")),
         "ptrace_scope_value": ptrace_scope,
         "ptrace_scope_2_compatible_with_strace": False,
         "summary": (
             f"ptrace-strace adds +{strace_res.get('overhead_p50_ms')} ms p50 "
-            f"({strace_res.get('overhead_ratio')}x baseline), exceeding H3 (<10 ms) "
-            f"and incompatible with kernel.yama.ptrace_scope=2. Keep ptrace-strace as "
-            f"OPT-IN (--audit-read-set, 0 ms default overhead) for high-assurance Wave A audit runs. "
-            f"On kernel {platform.release()} (uid={os.getuid()}), FAN_CLASS_NOTIF returns EPERM "
-            f"and eBPF/Tetragon requires privilege (unprivileged_bpf_disabled="
-            f"{ebpf_res.get('unprivileged_bpf_disabled')}); "
-            + (
-                "FAN_REPORT_FID/FAN_REPORT_DFID_NAME succeed unprivileged (errno=0, inode-scoped) "
-                if fanotify_fid_ok
-                else ""
-            )
-            + (
-                "and seccomp-unotify (SECCOMP_FILTER_FLAG_NEW_LISTENER) succeeds unprivileged "
-                f"({seccomp_res.get('setup_probe_ms')} ms setup). Prototype zero-ptrace "
-                "seccomp-unotify (or FAN_REPORT_FID where mount marking is unnecessary) for "
-                "unprivileged H3 (<10 ms) + ptrace_scope=2 compliance, and keep Tetragon eBPF LSM "
-                "as the privileged production/VPS tier."
-                if seccomp_avail
-                else "keep Tetragon eBPF LSM as the privileged production/VPS tier for H3 (<10 ms) and ptrace_scope=2."
-            )
+            f"({strace_res.get('overhead_ratio')}x baseline), failing H3 (<10 ms) and ptrace_scope=2. "
+            f"seccomp-unotify (continue) adds +{seccomp_res.get('overhead_p50_ms')} ms p50 "
+            f"({seccomp_res.get('overhead_ratio')}x, H3={'PASS' if seccomp_res.get('meets_h3_under_10ms') else 'FAIL'}), "
+            f"and fanotify (FAN_REPORT_DFID_NAME + FAN_MARK_INODE) adds +{fanotify_res.get('overhead_p50_ms')} ms p50 "
+            f"({fanotify_res.get('overhead_ratio')}x, H3={'PASS' if fanotify_res.get('meets_h3_under_10ms') else 'FAIL'}). "
+            "At ptrace_scope=2, fanotify DFID_NAME remains fully unprivileged (with tree-walk + async limits), "
+            "while seccomp-unotify's notif loop works but process_vm_readv /proc/<pid>/mem is blocked by Yama."
         ),
     }
 
@@ -429,13 +527,8 @@ def run_all(out_path: Path, iters: int = 7) -> dict[str, Any]:
             "yama_ptrace_scope": ptrace_scope,
             "lsm": lsm_raw.split(",") if lsm_raw else [],
         },
-        "observers": {
-            "none": plain_res,
-            "ptrace-strace": strace_res,
-            "fanotify": fanotify_res,
-            "seccomp-unotify": seccomp_res,
-            "ebpf-tetragon": ebpf_res,
-        },
+        "observers": obs,
+        "ptrace_scope_2_analysis": ptrace_scope_2_analysis,
         "recommendation": recommendation,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)

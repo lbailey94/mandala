@@ -22,17 +22,19 @@
     "none": {
       "observer": "none",
       "iters": 7,
-      "p50_ms": 43.23,
-      "p95_ms": 45.56,
+      "p50_ms": 43.5,
+      "p95_ms": 50.18,
+      "min_ms": 38.89,
+      "max_ms": 50.19,
       "overhead_ms": 0.0,
       "samples_ms": [
-        41.57,
-        41.31,
-        43.82,
-        43.23,
-        44.36,
-        46.08,
-        39.3
+        43.5,
+        43.29,
+        41.32,
+        38.89,
+        50.19,
+        50.14,
+        46.77
       ]
     },
     "ptrace-strace": {
@@ -41,21 +43,23 @@
       "ptrace_scope_compatible": true,
       "requires_ptrace_scope_max": 1,
       "iters": 7,
-      "p50_ms": 109.06,
-      "p95_ms": 122.58,
-      "overhead_p50_ms": 65.83,
-      "overhead_ratio": 2.52,
+      "p50_ms": 126.82,
+      "p95_ms": 154.77,
+      "min_ms": 110.93,
+      "max_ms": 161.94,
+      "overhead_p50_ms": 83.32,
+      "overhead_ratio": 2.92,
       "meets_h3_under_10ms": false,
       "sample_read_set_count": 1,
       "sample_read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
       "samples_ms": [
-        98.81,
-        109.06,
-        106.7,
-        126.17,
-        114.2,
-        106.67,
-        109.11
+        119.39,
+        112.87,
+        110.93,
+        126.82,
+        133.47,
+        138.06,
+        161.94
       ]
     },
     "fanotify": {
@@ -79,16 +83,123 @@
           "errno": 0,
           "error": null
         }
-      }
+      },
+      "mark_probes": {
+        "FAN_MARK_INODE": {
+          "permitted": true,
+          "errno": 0,
+          "error": null
+        },
+        "FAN_MARK_MOUNT": {
+          "permitted": false,
+          "errno": 1,
+          "error": "EPERM"
+        },
+        "FAN_MARK_FILESYSTEM": {
+          "permitted": false,
+          "errno": 1,
+          "error": "EPERM"
+        }
+      },
+      "open_by_handle_at": {
+        "permitted": false,
+        "errno": 1,
+        "error": "EPERM"
+      },
+      "iters": 7,
+      "p50_ms": 46.81,
+      "p95_ms": 51.35,
+      "min_ms": 45.26,
+      "max_ms": 51.58,
+      "overhead_p50_ms": 3.31,
+      "overhead_ratio": 1.08,
+      "meets_h3_under_10ms": true,
+      "sample_events_count": 1,
+      "sample_read_set_count": 1,
+      "sample_read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+      "samples_ms": [
+        51.58,
+        46.27,
+        50.26,
+        45.26,
+        46.2,
+        46.81,
+        50.8
+      ],
+      "note": "FAN_REPORT_DFID_NAME + FAN_MARK_INODE + FAN_EVENT_ON_CHILD works unprivileged and is immune to ptrace_scope=2, but FAN_MARK_MOUNT/FILESYSTEM and open_by_handle_at return EPERM unprivileged; directory tree must be walked explicitly, events are async (pid=0 across PID namespaces, subject to queue overflow)."
     },
     "seccomp-unotify": {
       "observer": "seccomp-unotify",
       "unprivileged_available": true,
       "requires_cap_sys_admin": false,
-      "ptrace_scope_compatible": true,
-      "setup_probe_ms": 2.06,
-      "child_exit_status": 0,
-      "note": "SECCOMP_FILTER_FLAG_NEW_LISTENER succeeds unprivileged with PR_SET_NO_NEW_PRIVS=1; viable zero-ptrace replacement for strace if paired with a supervisor notif loop (requires careful pidfd_getfd / /proc/<pid>/mem path reads and handles TOCTOU)."
+      "ptrace_scope_compatible_notif_loop": true,
+      "ptrace_scope_2_blocks_proc_mem_read": true,
+      "p50_ms": 70.67,
+      "p95_ms": 98.92,
+      "min_ms": 67.93,
+      "max_ms": 103.79,
+      "overhead_p50_ms": 27.17,
+      "overhead_ratio": 1.62,
+      "meets_h3_under_10ms": false,
+      "modes": {
+        "continue": {
+          "iters": 7,
+          "p50_ms": 70.67,
+          "p95_ms": 98.92,
+          "min_ms": 67.93,
+          "max_ms": 103.79,
+          "overhead_p50_ms": 27.17,
+          "overhead_ratio": 1.62,
+          "meets_h3_under_10ms": false,
+          "notif_count": 125,
+          "addfd_count": 0,
+          "continue_count": 125,
+          "id_invalid_count": 0,
+          "mem_errors": {},
+          "per_notif_p50_us": 58.23,
+          "per_notif_p95_us": 122.18,
+          "sample_read_set_count": 1,
+          "sample_read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+          "samples_ms": [
+            87.57,
+            103.79,
+            78.24,
+            67.93,
+            70.67,
+            69.48,
+            69.33
+          ]
+        },
+        "addfd": {
+          "iters": 7,
+          "p50_ms": 74.02,
+          "p95_ms": 105.64,
+          "min_ms": 66.13,
+          "max_ms": 111.14,
+          "overhead_p50_ms": 30.52,
+          "overhead_ratio": 1.7,
+          "meets_h3_under_10ms": false,
+          "notif_count": 125,
+          "addfd_count": 1,
+          "continue_count": 124,
+          "id_invalid_count": 0,
+          "mem_errors": {},
+          "per_notif_p50_us": 58.1,
+          "per_notif_p95_us": 128.81,
+          "sample_read_set_count": 1,
+          "sample_read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+          "samples_ms": [
+            66.13,
+            92.8,
+            111.14,
+            76.12,
+            74.02,
+            69.12,
+            70.18
+          ]
+        }
+      },
+      "note": "SECCOMP_FILTER_FLAG_NEW_LISTENER + NOTIF_RECV/SEND/ADDFD do not use ptrace, but reading pathname pointers via process_vm_readv or /proc/<pid>/mem uses PTRACE_MODE_ATTACH_REALCREDS and is blocked with EPERM at kernel.yama.ptrace_scope=2."
     },
     "ebpf-tetragon": {
       "observer": "ebpf-tetragon",
@@ -106,11 +217,36 @@
       "daemon_running": false
     }
   },
+  "ptrace_scope_2_analysis": {
+    "host_ptrace_scope_observed": 1,
+    "ptrace_strace_at_scope_2": {
+      "works_unprivileged": false,
+      "failure_errno": "EPERM",
+      "reason": "Yama ptrace_scope=2 (YAMA_SCOPE_CAPABILITY) requires CAP_SYS_PTRACE for ptrace attach."
+    },
+    "seccomp_unotify_at_scope_2": {
+      "filter_and_notif_loop_works_unprivileged": true,
+      "proc_mem_and_process_vm_readv_works_unprivileged": false,
+      "failure_errno": "EPERM",
+      "reason": "SECCOMP_SET_MODE_FILTER + NOTIF_RECV/SEND/ADDFD do not use ptrace, but reading child pathname memory via process_vm_readv or /proc/<pid>/mem calls ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS), which Yama ptrace_scope=2 denies without CAP_SYS_PTRACE (PR_SET_PTRACER only applies at scope=1)."
+    },
+    "fanotify_dfid_name_at_scope_2": {
+      "works_unprivileged": true,
+      "limitations": [
+        "FAN_MARK_MOUNT and FAN_MARK_FILESYSTEM return EPERM unprivileged (CAP_SYS_ADMIN required).",
+        "open_by_handle_at returns EPERM unprivileged (CAP_DAC_READ_SEARCH required).",
+        "FAN_MARK_INODE + FAN_EVENT_ON_CHILD is single-directory-level (must walk subdirs).",
+        "Async notification only (no synchronous gate; pid=0 across PID namespaces; queue overflow drops)."
+      ]
+    }
+  },
   "recommendation": {
     "h3_target_overhead_ms": 10.0,
     "ptrace_strace_meets_h3": false,
+    "seccomp_unotify_meets_h3": false,
+    "fanotify_dfid_meets_h3": true,
     "ptrace_scope_value": 1,
     "ptrace_scope_2_compatible_with_strace": false,
-    "summary": "ptrace-strace adds +65.83 ms p50 (2.52x baseline), exceeding H3 (<10 ms) and incompatible with kernel.yama.ptrace_scope=2. Keep ptrace-strace as OPT-IN (--audit-read-set, 0 ms default overhead) for high-assurance Wave A audit runs. On kernel 7.0.0-56-generic (uid=1000), FAN_CLASS_NOTIF returns EPERM and eBPF/Tetragon requires privilege (unprivileged_bpf_disabled=2); FAN_REPORT_FID/FAN_REPORT_DFID_NAME succeed unprivileged (errno=0, inode-scoped) and seccomp-unotify (SECCOMP_FILTER_FLAG_NEW_LISTENER) succeeds unprivileged (2.06 ms setup). Prototype zero-ptrace seccomp-unotify (or FAN_REPORT_FID where mount marking is unnecessary) for unprivileged H3 (<10 ms) + ptrace_scope=2 compliance, and keep Tetragon eBPF LSM as the privileged production/VPS tier."
+    "summary": "ptrace-strace adds +83.32 ms p50 (2.92x baseline), failing H3 (<10 ms) and ptrace_scope=2. seccomp-unotify (continue) adds +27.17 ms p50 (1.62x, H3=FAIL), and fanotify (FAN_REPORT_DFID_NAME + FAN_MARK_INODE) adds +3.31 ms p50 (1.08x, H3=PASS). At ptrace_scope=2, fanotify DFID_NAME remains fully unprivileged (with tree-walk + async limits), while seccomp-unotify's notif loop works but process_vm_readv /proc/<pid>/mem is blocked by Yama."
   }
 }

@@ -21,12 +21,19 @@ from pathlib import Path
 from . import trace_guard
 from .errors import PreflightError
 from .gnosis import GnosisTelemetry
+from .karmic_effects import (
+    EffectSignature,
+    ObservedEffects,
+    VALID_OBSERVERS,
+    build_effect_check_envelope,
+)
 from .kekkai_neural import KekkaiStatsMirror, classify_command_plan
 from .pre_command import (
     PolicyError,
     check_covert_egress_destinations,
     evaluate_pre_command,
     policy_digest,
+    validate_declared_effects,
     validate_policy,
     validate_vfs,
 )
@@ -220,6 +227,9 @@ class ExecResult:
     read_set_sha256: str | None = None
     read_set_count: int | None = None
     read_set_observer: str = "none"
+    read_paths: tuple[str, ...] = ()
+    write_paths: tuple[str, ...] = ()
+    concurrent_overlap: bool = False
 
 
 def parse_payload(payload_ref: str) -> dict:
@@ -830,7 +840,10 @@ class SandboxRunner:
                 egress: list | None = None,
                 read_set_sha256: str | None = None,
                 read_set_count: int | None = None,
-                read_set_observer: str = "none") -> ExecResult:
+                read_set_observer: str = "none",
+                read_paths: tuple[str, ...] = (),
+                write_paths: tuple[str, ...] = (),
+                concurrent_overlap: bool = False) -> ExecResult:
         return ExecResult(
             exit_code=exit_code,
             stdout_hash=sha256_prefixed(stdout),
@@ -841,6 +854,9 @@ class SandboxRunner:
             read_set_sha256=read_set_sha256,
             read_set_count=read_set_count,
             read_set_observer=read_set_observer,
+            read_paths=read_paths,
+            write_paths=write_paths,
+            concurrent_overlap=concurrent_overlap,
         )
 
     def _egress_log_env(self, plan: dict) -> tuple[dict | None, Path | None]:
@@ -911,6 +927,7 @@ class SandboxRunner:
             rs_sha256: str | None = None
             rs_count: int | None = None
             rs_observer = "none"
+            rs_paths: tuple[str, ...] = ()
             if trace_path is not None:
                 rs_summary = summarize_trace_file(
                     trace_path,
@@ -920,6 +937,9 @@ class SandboxRunner:
                 rs_sha256 = rs_summary["read_set_sha256"]
                 rs_count = rs_summary["read_set_count"]
                 rs_observer = rs_summary["read_set_observer"]
+                rs_paths = tuple(
+                    entry["relpath"] for entry in rs_summary.get("read_set", ())
+                )
             return self._result(
                 plan,
                 exit_code,
@@ -930,6 +950,7 @@ class SandboxRunner:
                 read_set_sha256=rs_sha256,
                 read_set_count=rs_count,
                 read_set_observer=rs_observer,
+                read_paths=rs_paths,
             )
         finally:
             if trace_path is not None:
@@ -1946,6 +1967,7 @@ class Orchestrator:
         idempotency_key: str | None = None,
         vfs: list[dict] | None = None,
         policy: dict | None = None,
+        declared_effects: dict | None = None,
     ) -> dict:
         # Authorization precedes the idempotency cache: membership is checked
         # before a cached pass (and its token) can be returned. Cache keys are
@@ -1968,6 +1990,9 @@ class Orchestrator:
         if policy is not None:
             norm_policy = validate_policy(policy)
             p_digest = policy_digest(norm_policy)
+        norm_effects = effects_sha256 = None
+        if declared_effects is not None:
+            norm_effects, effects_sha256 = validate_declared_effects(declared_effects)
         request = {
             "minutes": minutes,
             "slot_class": slot_class,
@@ -1978,6 +2003,8 @@ class Orchestrator:
             request["vfs"] = public_vfs
         if p_digest is not None:
             request["policy_digest"] = p_digest
+        if effects_sha256 is not None:
+            request["declared_effect_sha256"] = effects_sha256
         cache_key = (
             f"pass:{tenant_id}:{agent_did}:{idempotency_key}" if idempotency_key else None
         )
@@ -2019,7 +2046,14 @@ class Orchestrator:
             claims["vfs"] = public_vfs
         if p_digest is not None:
             claims["policy_digest"] = p_digest
-        token = issue_pass(self.gate_did, self.gate_key, claims)
+        if effects_sha256 is not None:
+            claims["declared_effect_sha256"] = effects_sha256
+        token = issue_pass(
+            self.gate_did,
+            self.gate_key,
+            claims,
+            declared_effect_sha256=effects_sha256,
+        )
 
         body = {
             "gate_id": self.gate_id,
@@ -2040,6 +2074,8 @@ class Orchestrator:
             body["vfs"] = public_vfs
         if p_digest is not None:
             body["policy_digest"] = p_digest
+        if effects_sha256 is not None:
+            body["declared_effect_sha256"] = effects_sha256
 
         slot = dict(
             Slot(
@@ -2069,6 +2105,9 @@ class Orchestrator:
             pass_record["vfs"] = private_vfs
         if norm_policy is not None:
             pass_record["policy"] = norm_policy
+        if norm_effects is not None and effects_sha256 is not None:
+            pass_record["declared_effects"] = norm_effects
+            pass_record["declared_effect_sha256"] = effects_sha256
         self.registry.put_pass(pass_record)
         (self.workspaces_dir / slot_id).mkdir(parents=True, exist_ok=True)
         result = {
@@ -2120,6 +2159,9 @@ class Orchestrator:
             raise PassError("token_invalid", "pass record not found")
         if pass_record.get("agent_id") != claims.get("sub"):
             raise PassError("token_subject_mismatch", "token subject is not the pass agent")
+        expected_effect_sha = pass_record.get("declared_effect_sha256")
+        if expected_effect_sha is not None and claims.get("declared_effect_sha256") != expected_effect_sha:
+            raise PassError("token_invalid", "declared_effect_sha256 mismatch")
         if not claims.get("jti"):
             raise PassError("token_invalid", "pass token has no jti")
         return claims
@@ -2255,6 +2297,7 @@ class Orchestrator:
         trace_path: str | None = None,
         auto_rollback: bool = False,
         audit_read_set: bool = False,
+        declared_effects: dict | None = None,
     ) -> dict:
         # Authorization precedes the idempotency cache on every path: a cached
         # result is only returned to a caller that passes the tenant check and
@@ -2283,9 +2326,30 @@ class Orchestrator:
         pass_record = self.registry.get_pass(slot.get("pass_id") or "") or {}
         slot_vfs = pass_record.get("vfs")
         slot_policy = pass_record.get("policy")
+        effective_declared_effects = pass_record.get("declared_effects")
+        if declared_effects is not None:
+            try:
+                exec_effects, exec_effects_sha256 = validate_declared_effects(declared_effects)
+            except (ValueError, TypeError) as exc:
+                raise PolicyError(
+                    f"pre-command policy rejected invalid declared_effects: {exc}",
+                    rule="invalid_declared_effects",
+                    target="declared_effects",
+                    trace_step={
+                        "type": "effect_check",
+                        "target": "declared_effects",
+                        "ok": False,
+                        "property": "EffectPurity",
+                        "detail": str(exc),
+                    },
+                ) from exc
+            pinned_sha = pass_record.get("declared_effect_sha256")
+            if pinned_sha is not None and exec_effects_sha256 != pinned_sha:
+                raise PassError("token_invalid", "declared_effect_sha256 mismatch")
+            effective_declared_effects = exec_effects
         pre_cmd_result = None
         kekkai_result = None
-        if slot_vfs is not None or slot_policy is not None:
+        if slot_vfs is not None or slot_policy is not None or effective_declared_effects is not None:
             plan = parse_payload(payload_ref)
             try:
                 pre_cmd_result = evaluate_pre_command(
@@ -2293,6 +2357,7 @@ class Orchestrator:
                     workspace=str(self.workspaces_dir / slot_id),
                     vfs=slot_vfs,
                     policy=slot_policy,
+                    declared_effects=effective_declared_effects,
                 )
             except PolicyError as exc:
                 self.gnosis.record_denial(
@@ -2488,6 +2553,37 @@ class Orchestrator:
             execution_body["pre_command"] = pre_cmd_result
         if trace_guard_result is not None:
             execution_body["trace_guard"] = trace_guard_result
+        if effective_declared_effects is not None:
+            declared_sig = EffectSignature.from_dict(effective_declared_effects)
+            obs_tier = execution_body["read_set_observer"]
+            if obs_tier not in VALID_OBSERVERS:
+                obs_tier = "none"
+            observed_effects = ObservedEffects(
+                read_paths=tuple(getattr(result, "read_paths", ()) or ()),
+                write_paths=tuple(getattr(result, "write_paths", ()) or ()),
+                egress_events=tuple(execution_body["egress"]),
+                concurrent_overlap=bool(getattr(result, "concurrent_overlap", False)),
+                observer=obs_tier,
+                enforcer_tier=execution_body["enforcer_tier"],
+                declared_effect_sha256=claims.get("declared_effect_sha256"),
+            )
+            effect_check = build_effect_check_envelope(
+                declared_sig, observed_effects
+            )
+            # Continuity Receipt v0 forbids floats in canonical_bytes.
+            effect_check["debt"] = (
+                int(effect_check["debt"])
+                if float(effect_check["debt"]).is_integer()
+                else f"{effect_check['debt']:.4f}"
+            )
+            for v in effect_check.get("violations", ()):
+                if isinstance(v, dict) and isinstance(v.get("weight"), float):
+                    v["weight"] = (
+                        int(v["weight"])
+                        if v["weight"].is_integer()
+                        else f"{v['weight']:.4f}"
+                    )
+            execution_body["effect_check"] = effect_check
         execution = self._emit(
             slot,
             "task.execution",
