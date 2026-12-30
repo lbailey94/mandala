@@ -60,16 +60,17 @@ def _get_libc() -> ctypes.CDLL:
     return _LIBC
 
 
-def name_to_handle_bytes(path: Path) -> bytes | None:
+def name_to_handle_bytes(path: Path | str | bytes) -> bytes | None:
     """Resolve a path's kernel `file_handle` blob via `name_to_handle_at`."""
     libc = _get_libc()
     buf = ctypes.create_string_buffer(8 + 128)
     struct.pack_into("Ii", buf, 0, 128, 0)
     mount_id = ctypes.c_int(0)
+    path_bytes = path if isinstance(path, bytes) else os.fsencode(path)
     ctypes.set_errno(0)
     rc = libc.name_to_handle_at(
         AT_FDCWD,
-        os.fsencode(str(path)),
+        path_bytes,
         buf,
         ctypes.byref(mount_id),
         0,
@@ -139,17 +140,24 @@ class FanotifyObserver:
             self.close()
             raise
 
-    def _mark_dir(self, dpath: Path, *, ignore_missing: bool = False) -> None:
-        resolved = dpath.resolve()
+    def _mark_dir(
+        self,
+        dpath: Path,
+        *,
+        ignore_missing: bool = False,
+        already_resolved: bool = False,
+    ) -> None:
+        resolved = dpath if already_resolved else dpath.resolve()
         if resolved in self._marked_set:
             return
+        path_bytes = os.fsencode(resolved)
         ctypes.set_errno(0)
         rc = self.libc.fanotify_mark(
             self.fd,
             FAN_MARK_ADD | FAN_MARK_INODE,
             ctypes.c_uint64(FAN_WATCH_MASK),
             AT_FDCWD,
-            os.fsencode(str(resolved)),
+            path_bytes,
         )
         if rc != 0:
             err = ctypes.get_errno()
@@ -158,17 +166,33 @@ class FanotifyObserver:
             raise OSError(err, os.strerror(err), f"fanotify_mark({resolved})")
         self._marked_set.add(resolved)
         self.marked_dirs += 1
-        fh = name_to_handle_bytes(resolved)
+        fh = name_to_handle_bytes(path_bytes)
         if fh is not None:
             self.dir_handles[fh] = resolved
 
     def _mark_tree(self, *, walk_subdirs: bool) -> None:
-        self._mark_dir(self.root_dir)
-        if walk_subdirs:
-            for dirpath, _dirnames, _filenames in os.walk(self.root_dir):
-                p = Path(dirpath).resolve()
-                if p != self.root_dir:
-                    self._mark_dir(p, ignore_missing=True)
+        self._mark_dir(self.root_dir, already_resolved=True)
+        if not walk_subdirs:
+            return
+        stack: list[Path] = [self.root_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                sub = Path(entry.path)
+                                self._mark_dir(
+                                    sub,
+                                    ignore_missing=True,
+                                    already_resolved=True,
+                                )
+                                stack.append(sub)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
 
     def drain_events(self) -> list[dict[str, Any]]:
         """Drain all pending fanotify events without blocking and update state."""
@@ -217,7 +241,7 @@ class FanotifyObserver:
                             if mask & FAN_ONDIR:
                                 if mask & (FAN_CREATE | FAN_MOVED_TO):
                                     self.new_dir_race = True
-                                    if target.is_dir():
+                                    if not target.is_symlink() and target.is_dir():
                                         self._mark_dir(target, ignore_missing=True)
                             elif relpath is not None:
                                 if mask & FAN_WRITE_MASK:
@@ -263,6 +287,24 @@ class FanotifyObserver:
             "events_count": self.events_count,
         }
 
+    def reset_for_next_run(self) -> bool:
+        """Drain any inter-run events and reset per-run state for sequential reuse.
+
+        Returns False if the observer is closed or experienced `FAN_Q_OVERFLOW`
+        (either previously or while draining inter-run events), in which case
+        the caller must discard this instance and create a fresh observer.
+        """
+        if self.fd < 0 or self.overflow:
+            return False
+        self.drain_events()
+        if self.overflow:
+            return False
+        self.events_count = 0
+        self.new_dir_race = False
+        self._read_rels.clear()
+        self._write_rels.clear()
+        return True
+
     def close(self) -> None:
         if self.fd >= 0:
             try:
@@ -291,18 +333,28 @@ def snapshot_workspace(root_dir: Path | str | None) -> SnapshotMap:
     root = Path(root_dir)
     if not root.is_dir():
         return {}
-    root_resolved = root.resolve()
+    root_resolved = str(root.resolve())
     snap: SnapshotMap = {}
-    for dirpath, _dirnames, filenames in os.walk(root_resolved):
-        dp = Path(dirpath)
-        for fname in filenames:
-            fpath = dp / fname
-            try:
-                st = fpath.lstat()
-            except OSError:
-                continue
-            rel = fpath.relative_to(root_resolved).as_posix()
-            snap[rel] = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    stack: list[tuple[str, str]] = [(root_resolved, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, f"{rel_prefix}{entry.name}/"))
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            snap[f"{rel_prefix}{entry.name}"] = (
+                                int(st.st_ino),
+                                int(st.st_mtime_ns),
+                                int(st.st_size),
+                            )
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return snap
 
 

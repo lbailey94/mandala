@@ -18,6 +18,8 @@ from typing import Any
 
 GNOSIS_GATE_SCHEMA = "gnosis.gate_lite.v1"
 RECENT_DENIALS_MAX = 10
+RECENT_EFFECT_EVENTS_MAX = 10
+QUARANTINED_KEYS_MAX = 50
 
 
 def _rfc3339(ts: float | None = None) -> str:
@@ -86,9 +88,16 @@ class GnosisTelemetry:
             "exec_failed": 0,
             "trace_guard_pass": 0,
             "trace_guard_fail": 0,
+            "effect_cb_open": 0,
+            "effect_debt_nonzero": 0,
+            "karma_quarantine_trips": 0,
         }
         self._last_execution: dict[str, Any] | None = None
         self._recent_denials: list[dict[str, Any]] = []
+        self._karma_debt_total: float = 0.0
+        self._last_effect_check: dict[str, Any] | None = None
+        self._recent_effect_events: list[dict[str, Any]] = []
+        self._quarantined_keys: dict[str, dict[str, Any]] = {}
         self._load_existing()
 
     def _load_existing(self) -> None:
@@ -112,6 +121,24 @@ class GnosisTelemetry:
         prev_denials = data.get("recent_denials")
         if isinstance(prev_denials, list):
             self._recent_denials = [d for d in prev_denials if isinstance(d, dict)][-RECENT_DENIALS_MAX:]
+        prev_karmic = data.get("karmic_effects")
+        if isinstance(prev_karmic, dict):
+            try:
+                self._karma_debt_total = max(0.0, float(prev_karmic.get("debt_total") or 0.0))
+            except (TypeError, ValueError):
+                self._karma_debt_total = 0.0
+            if isinstance(prev_karmic.get("last_effect_check"), dict):
+                self._last_effect_check = dict(prev_karmic["last_effect_check"])
+            if isinstance(prev_karmic.get("recent_events"), list):
+                self._recent_effect_events = [
+                    e for e in prev_karmic["recent_events"] if isinstance(e, dict)
+                ][-RECENT_EFFECT_EVENTS_MAX:]
+            if isinstance(prev_karmic.get("quarantined_keys"), dict):
+                self._quarantined_keys = {
+                    str(k): dict(v)
+                    for k, v in list(prev_karmic["quarantined_keys"].items())[-QUARANTINED_KEYS_MAX:]
+                    if isinstance(v, dict)
+                }
 
     def snapshot(self, *, runner: Any, slot_counts: dict[str, int]) -> dict[str, Any]:
         now = time.time()
@@ -128,6 +155,12 @@ class GnosisTelemetry:
             "counters": dict(self._counters),
             "last_execution": dict(self._last_execution) if self._last_execution else None,
             "recent_denials": list(self._recent_denials),
+            "karmic_effects": {
+                "debt_total": f"{self._karma_debt_total:.4f}",
+                "last_effect_check": dict(self._last_effect_check) if self._last_effect_check else None,
+                "recent_events": list(self._recent_effect_events),
+                "quarantined_keys": dict(self._quarantined_keys),
+            },
         }
 
     def flush(self, *, runner: Any, slot_counts: dict[str, int]) -> dict[str, Any]:
@@ -144,6 +177,61 @@ class GnosisTelemetry:
 
     def record_pass(self, *, runner: Any, slot_counts: dict[str, int]) -> dict[str, Any]:
         self._counters["passes_issued"] += 1
+        return self.flush(runner=runner, slot_counts=slot_counts)
+
+    def record_effect_check(
+        self,
+        *,
+        slot_id: str,
+        circuit_action: str,
+        debt: str | float,
+        strict_assurance: bool = False,
+        quarantined: bool = False,
+        quarantine_keys: tuple[str, ...] = (),
+        quarantine_record: dict[str, Any] | None = None,
+        runner: Any,
+        slot_counts: dict[str, int],
+    ) -> dict[str, Any]:
+        try:
+            debt_val = max(0.0, float(debt))
+        except (TypeError, ValueError):
+            debt_val = 0.0
+        if circuit_action == "CB_OPEN":
+            self._counters["effect_cb_open"] += 1
+        if debt_val > 0.0:
+            self._counters["effect_debt_nonzero"] += 1
+            self._karma_debt_total = round(self._karma_debt_total + debt_val, 4)
+        if quarantined:
+            self._counters["karma_quarantine_trips"] += 1
+            for qk in quarantine_keys:
+                self._quarantined_keys[str(qk)] = dict(quarantine_record or {"active": True})
+            if len(self._quarantined_keys) > QUARANTINED_KEYS_MAX:
+                excess = len(self._quarantined_keys) - QUARANTINED_KEYS_MAX
+                for old_k in list(self._quarantined_keys.keys())[:excess]:
+                    del self._quarantined_keys[old_k]
+        event = {
+            "ts": _rfc3339(),
+            "slot_id": str(slot_id),
+            "circuit_action": str(circuit_action),
+            "debt": f"{debt_val:.4f}",
+            "strict_assurance": bool(strict_assurance),
+            "quarantined": bool(quarantined),
+        }
+        self._last_effect_check = dict(event)
+        if circuit_action == "CB_OPEN" or debt_val > 0.0 or quarantined:
+            self._recent_effect_events.append(event)
+            self._recent_effect_events = self._recent_effect_events[-RECENT_EFFECT_EVENTS_MAX:]
+        return self.flush(runner=runner, slot_counts=slot_counts)
+
+    def clear_quarantine(
+        self,
+        keys: tuple[str, ...],
+        *,
+        runner: Any,
+        slot_counts: dict[str, int],
+    ) -> dict[str, Any]:
+        for k in keys:
+            self._quarantined_keys.pop(str(k), None)
         return self.flush(runner=runner, slot_counts=slot_counts)
 
     def record_denial(
@@ -168,6 +256,61 @@ class GnosisTelemetry:
             }
         )
         self._recent_denials = self._recent_denials[-RECENT_DENIALS_MAX:]
+        return self.flush(runner=runner, slot_counts=slot_counts)
+
+    def record_effect_check(
+        self,
+        *,
+        slot_id: str,
+        circuit_action: str,
+        debt: str | float,
+        strict_assurance: bool = False,
+        quarantined: bool = False,
+        quarantine_keys: tuple[str, ...] = (),
+        quarantine_record: dict[str, Any] | None = None,
+        runner: Any,
+        slot_counts: dict[str, int],
+    ) -> dict[str, Any]:
+        try:
+            debt_val = max(0.0, float(debt))
+        except (TypeError, ValueError):
+            debt_val = 0.0
+        if circuit_action == "CB_OPEN":
+            self._counters["effect_cb_open"] += 1
+        if debt_val > 0.0:
+            self._counters["effect_debt_nonzero"] += 1
+            self._karma_debt_total = round(self._karma_debt_total + debt_val, 4)
+        if quarantined:
+            self._counters["karma_quarantine_trips"] += 1
+            for qk in quarantine_keys:
+                self._quarantined_keys[str(qk)] = dict(quarantine_record or {"active": True})
+            if len(self._quarantined_keys) > QUARANTINED_KEYS_MAX:
+                excess = len(self._quarantined_keys) - QUARANTINED_KEYS_MAX
+                for old_k in list(self._quarantined_keys.keys())[:excess]:
+                    del self._quarantined_keys[old_k]
+        event = {
+            "ts": _rfc3339(),
+            "slot_id": str(slot_id),
+            "circuit_action": str(circuit_action),
+            "debt": f"{debt_val:.4f}",
+            "strict_assurance": bool(strict_assurance),
+            "quarantined": bool(quarantined),
+        }
+        self._last_effect_check = dict(event)
+        if circuit_action == "CB_OPEN" or debt_val > 0.0 or quarantined:
+            self._recent_effect_events.append(event)
+            self._recent_effect_events = self._recent_effect_events[-RECENT_EFFECT_EVENTS_MAX:]
+        return self.flush(runner=runner, slot_counts=slot_counts)
+
+    def clear_quarantine(
+        self,
+        keys: tuple[str, ...],
+        *,
+        runner: Any,
+        slot_counts: dict[str, int],
+    ) -> dict[str, Any]:
+        for k in keys:
+            self._quarantined_keys.pop(str(k), None)
         return self.flush(runner=runner, slot_counts=slot_counts)
 
     def record_exec(
@@ -203,4 +346,59 @@ class GnosisTelemetry:
             "trace_guard_ok": trace_guard_ok,
             "receipt_id": str(receipt_id),
         }
+        return self.flush(runner=runner, slot_counts=slot_counts)
+
+    def record_effect_check(
+        self,
+        *,
+        slot_id: str,
+        circuit_action: str,
+        debt: str | float,
+        strict_assurance: bool = False,
+        quarantined: bool = False,
+        quarantine_keys: tuple[str, ...] = (),
+        quarantine_record: dict[str, Any] | None = None,
+        runner: Any,
+        slot_counts: dict[str, int],
+    ) -> dict[str, Any]:
+        try:
+            debt_val = max(0.0, float(debt))
+        except (TypeError, ValueError):
+            debt_val = 0.0
+        if circuit_action == "CB_OPEN":
+            self._counters["effect_cb_open"] += 1
+        if debt_val > 0.0:
+            self._counters["effect_debt_nonzero"] += 1
+            self._karma_debt_total = round(self._karma_debt_total + debt_val, 4)
+        if quarantined:
+            self._counters["karma_quarantine_trips"] += 1
+            for qk in quarantine_keys:
+                self._quarantined_keys[str(qk)] = dict(quarantine_record or {"active": True})
+            if len(self._quarantined_keys) > QUARANTINED_KEYS_MAX:
+                excess = len(self._quarantined_keys) - QUARANTINED_KEYS_MAX
+                for old_k in list(self._quarantined_keys.keys())[:excess]:
+                    del self._quarantined_keys[old_k]
+        event = {
+            "ts": _rfc3339(),
+            "slot_id": str(slot_id),
+            "circuit_action": str(circuit_action),
+            "debt": f"{debt_val:.4f}",
+            "strict_assurance": bool(strict_assurance),
+            "quarantined": bool(quarantined),
+        }
+        self._last_effect_check = dict(event)
+        if circuit_action == "CB_OPEN" or debt_val > 0.0 or quarantined:
+            self._recent_effect_events.append(event)
+            self._recent_effect_events = self._recent_effect_events[-RECENT_EFFECT_EVENTS_MAX:]
+        return self.flush(runner=runner, slot_counts=slot_counts)
+
+    def clear_quarantine(
+        self,
+        keys: tuple[str, ...],
+        *,
+        runner: Any,
+        slot_counts: dict[str, int],
+    ) -> dict[str, Any]:
+        for k in keys:
+            self._quarantined_keys.pop(str(k), None)
         return self.flush(runner=runner, slot_counts=slot_counts)

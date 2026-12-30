@@ -30,6 +30,7 @@ from .fanotify_observer import (
     snapshot_workspace,
 )
 from .gnosis import GnosisTelemetry
+from .homeostat import karma_actuation_armed
 from .karmic_effects import (
     EffectSignature,
     ObservedEffects,
@@ -901,6 +902,11 @@ class SandboxRunner:
         """True when the sandbox leaves a host-writable tmpdir (e.g. Landlock-only)."""
         return self.sandbox_class == "landlock"
 
+    _communicate_timeout_pad: int = 10
+
+    def _resources_for_proc(self, proc) -> dict | None:
+        return None
+
     def run(
         self,
         slot: dict,
@@ -962,7 +968,7 @@ class SandboxRunner:
                 on_spawn(proc.pid, os.getpgid(proc.pid), getattr(proc, "unit", None))
             timed_out = False
             try:
-                stdout, stderr = proc.communicate(timeout=self._wall_seconds(slot) + 10)
+                stdout, stderr = proc.communicate(timeout=self._wall_seconds(slot) + self._communicate_timeout_pad)
             except subprocess.TimeoutExpired:
                 self._terminate(proc)
                 stdout, stderr = proc.communicate()
@@ -1038,6 +1044,7 @@ class SandboxRunner:
                 stdout or b"",
                 stderr or b"",
                 killed_by=killed_by,
+                resources=self._resources_for_proc(proc),
                 egress=egress,
                 read_set_sha256=rs_sha256,
                 read_set_count=rs_count,
@@ -1511,20 +1518,36 @@ class SliceRunner(SandboxRunner):
     """
 
     sandbox_class = "unknown"
+    _communicate_timeout_pad: int = 15
 
     def __init__(self, runner_path: str, cpu_percent: int | None = None, sandbox_class: str | None = None):
         super().__init__(runner_path, sandbox_class=sandbox_class)
         self.cpu_percent = cpu_percent
 
-    def _popen(self, slot: dict, plan: dict, env: dict | None = None):
+    def _resources_for_proc(self, proc) -> dict | None:
+        return {
+            "cpu_ms": 0,
+            "mem_peak_mb": getattr(proc, "mem_peak_mb", 0),
+            "disk_peak_mb": 0,
+        }
+
+    def _popen(
+        self,
+        slot: dict,
+        plan: dict,
+        env: dict | None = None,
+        argv_override: list[str] | None = None,
+    ):
         unit = f"mandala-{slot['slot_id']}-{uuid.uuid4().hex[:6]}"
         quotas = slot["quotas"]
         cpu = self.cpu_percent or CPU_QUOTA_PERCENT.get(slot.get("slot_class", "small"), 100)
-        proxy_log_env = []
+        extra_env = []
         if self.profile_id == PROFILE_ID_EGRESS and env and "MANDALA_EGRESS_LOG" in env:
             # A transient service gets the manager's environment, not that of
             # its systemd-run client. Forward only this per-run evidence path.
-            proxy_log_env = [f"--setenv=MANDALA_EGRESS_LOG={env['MANDALA_EGRESS_LOG']}"]
+            extra_env.append(f"--setenv=MANDALA_EGRESS_LOG={env['MANDALA_EGRESS_LOG']}")
+        if env and "TMPDIR" in env:
+            extra_env.append(f"--setenv=TMPDIR={env['TMPDIR']}")
         argv = [
             "systemd-run",
             "--user",
@@ -1543,8 +1566,8 @@ class SliceRunner(SandboxRunner):
             f"RuntimeMaxSec={self._wall_seconds(slot)}s",
             "-p",
             "TimeoutStopSec=5s",
-            *proxy_log_env,
-            *self._argv(plan),
+            *extra_env,
+            *(argv_override if argv_override is not None else self._argv(plan)),
         ]
         proc = subprocess.Popen(
             argv,
@@ -1594,33 +1617,6 @@ class SliceRunner(SandboxRunner):
             return "wall"
         return None
 
-    def run(self, slot: dict, payload_ref: str, on_spawn=None) -> ExecResult:
-        self._require_profile()
-        plan = parse_payload(payload_ref)
-        if slot.get("workspace"):
-            plan["workspace"] = slot["workspace"]
-        env, log_dir = self._egress_log_env(plan)
-        proc = self._popen(slot, plan, env=env)
-        if on_spawn:
-            on_spawn(proc.pid, os.getpgid(proc.pid), getattr(proc, "unit", None))
-        try:
-            stdout, stderr = proc.communicate(timeout=self._wall_seconds(slot) + 15)
-        except subprocess.TimeoutExpired:
-            self._terminate(proc)
-            stdout, stderr = proc.communicate()
-        killed_by = self._inspect_kill(slot, proc)
-        exit_code = 137 if killed_by else proc.returncode
-        resources = {
-            "cpu_ms": 0,
-            "mem_peak_mb": getattr(proc, "mem_peak_mb", 0),
-            "disk_peak_mb": 0,
-        }
-        egress = self._egress_log_result(plan, log_dir)
-        if any(entry.get("evidence_error") for entry in (egress or [])):
-            exit_code = 125
-        return self._result(plan, exit_code, stdout or b"", stderr or b"",
-                            killed_by=killed_by, resources=resources, egress=egress)
-
 
 def build_runner(runner_path: str | None, slice_mode: bool = False, sandbox_class: str | None = None):
     if not runner_path:
@@ -1654,6 +1650,8 @@ class Orchestrator:
         gnosis_path: str | Path | None = None,
         kekkai_sock_path: str | Path | None = None,
         kekkai_stats_path: str | Path | None = None,
+        karma_quarantine_enabled: bool | None = None,
+        karma_quarantine_cooldown_s: float = 300.0,
     ):
         if RECEIPT_IMPORT_ERROR is not None:
             raise PreflightError(
@@ -1743,6 +1741,12 @@ class Orchestrator:
             if kekkai_stats_path is not None
             else (os.environ.get("MANDALA_KEKKAI_STATS_PATH") or None)
         )
+        self.karma_quarantine_enabled = (
+            bool(karma_quarantine_enabled)
+            if karma_quarantine_enabled is not None
+            else (os.environ.get("WM_KARMA_QUARANTINE", "").strip().lower() in ("1", "true", "yes", "on"))
+        )
+        self.karma_quarantine_cooldown_s = max(0.0, float(karma_quarantine_cooldown_s))
 
     def _slot_counts(self) -> dict[str, int]:
         counts = {
@@ -1766,6 +1770,68 @@ class Orchestrator:
         if flush:
             return self.gnosis.flush(runner=self.runner, slot_counts=self._slot_counts())
         return self.gnosis.snapshot(runner=self.runner, slot_counts=self._slot_counts())
+
+    @staticmethod
+    def _karma_quarantine_key(tenant_id: str, slot_id: str | None = None) -> str:
+        return f"slot:{tenant_id}:{slot_id}" if slot_id else f"tenant:{tenant_id}"
+
+    def _active_karma_quarantine(self, key: str) -> dict | None:
+        rec = self.registry.recall(f"karma_quarantine:{key}")
+        if not isinstance(rec, dict) or not rec.get("active"):
+            return None
+        exp = rec.get("expires_at_ms")
+        if exp is not None and int(time.time() * 1000) >= int(exp):
+            self.registry.remember(
+                f"karma_quarantine:{key}",
+                {"active": False, "expired_at_ms": int(time.time() * 1000)},
+            )
+            self.gnosis.clear_quarantine((key,), runner=self.runner, slot_counts=self._slot_counts())
+            return None
+        return rec
+
+    def reset_karma_quarantine(self, tenant_id: str, slot_id: str | None = None) -> dict:
+        """Clear active karmic circuit-breaker quarantine for a tenant (and optional slot)."""
+        keys = [self._karma_quarantine_key(tenant_id)]
+        if slot_id is not None:
+            keys.append(self._karma_quarantine_key(tenant_id, slot_id))
+        now_ms = int(time.time() * 1000)
+        for qkey in keys:
+            self.registry.remember(f"karma_quarantine:{qkey}", {"active": False, "reset_at_ms": now_ms})
+        self.gnosis.clear_quarantine(tuple(keys), runner=self.runner, slot_counts=self._slot_counts())
+        return {"reset": True, "keys": keys}
+
+    def _enforce_karma_quarantine(
+        self,
+        tenant_id: str,
+        slot_id: str | None = None,
+        *,
+        for_pass: bool = False,
+    ) -> None:
+        if not self.karma_quarantine_enabled or not karma_actuation_armed():
+            return
+        keys = [self._karma_quarantine_key(tenant_id)]
+        if slot_id is not None:
+            keys.insert(0, self._karma_quarantine_key(tenant_id, slot_id))
+        for qkey in keys:
+            rec = self._active_karma_quarantine(qkey)
+            if rec is None:
+                continue
+            detail = f"karmic circuit-breaker quarantine active for {qkey} (debt={rec.get('debt', '0.0000')})"
+            self.gnosis.record_denial(
+                rule="karma_quarantine_open",
+                scope=qkey,
+                property_name="KarmicEffectConfinement",
+                runner=self.runner,
+                slot_counts=self._slot_counts(),
+            )
+            if for_pass:
+                raise PassError("karma_quarantine_open", detail)
+            raise PolicyError(
+                detail,
+                rule="karma_quarantine_open",
+                target=qkey,
+                trace_step={"type": "effect_check", "rule": "karma_quarantine_open", "target": qkey},
+            )
 
     # -- registry helpers -------------------------------------------------
     def add_tenant(self, tenant_id: str, agents: list[str], **kwargs) -> dict:
@@ -2084,6 +2150,7 @@ class Orchestrator:
                 "agent_not_registered",
                 f"agent {agent_did} is not registered to tenant {tenant_id}",
             )
+        self._enforce_karma_quarantine(tenant_id, for_pass=True)
         if slot_class not in SLOT_CLASSES:
             raise ValueError(f"unknown slot class {slot_class}")
         public_vfs = private_vfs = None
@@ -2417,6 +2484,7 @@ class Orchestrator:
         # the original payload. Cache keys are tenant+slot scoped.
         slot = self._authorized_slot(tenant_id, slot_id)
         claims = self._verify_exec_token(slot, token, agent_id)
+        self._enforce_karma_quarantine(tenant_id, slot_id, for_pass=False)
         if isinstance(self.runner, SandboxRunner):
             # An old idempotency result must not make an unqualified runner
             # appear ready. This also precedes reservation, token burn, and
@@ -2711,8 +2779,15 @@ class Orchestrator:
                         self._active_runs_by_tenant.pop(tenant_id, None)
 
         if track_fs_delta:
-            after_snap = snapshot_workspace(ws_dir)
-            snap_writes = set(diff_workspace_snapshots(before_snap, after_snap))
+            fanotify_complete = (
+                getattr(result, "read_set_observer", None) == "fanotify-fid"
+                and not getattr(result, "observer_incomplete", False)
+                and not getattr(result, "incomplete_reasons", ())
+            )
+            snap_writes: set[str] = set()
+            if not fanotify_complete:
+                after_snap = snapshot_workspace(ws_dir)
+                snap_writes.update(diff_workspace_snapshots(before_snap, after_snap))
             if runner_tmpdir is not None:
                 after_runner_tmp_snap = snapshot_workspace(runner_tmpdir)
                 snap_writes.update(
@@ -2826,6 +2901,52 @@ class Orchestrator:
                 if isinstance(v, dict) and v.get("weight") is not None:
                     v["weight"] = f"{float(v['weight']):.4f}"
             execution_body["effect_check"] = effect_check
+            circuit_action = str(effect_check.get("circuit_action") or "ALLOW")
+            debt_str = str(effect_check.get("debt") or "0.0000")
+            try:
+                debt_val = float(debt_str)
+            except ValueError:
+                debt_val = 0.0
+            if circuit_action == "CB_OPEN" or debt_val > 0.0:
+                quarantined = False
+                qkeys: tuple[str, ...] = ()
+                qrec: dict[str, Any] | None = None
+                if (
+                    circuit_action == "CB_OPEN"
+                    and self.karma_quarantine_enabled
+                    and karma_actuation_armed()
+                ):
+                    now_ms = int(time.time() * 1000)
+                    exp_ms = (
+                        now_ms + int(self.karma_quarantine_cooldown_s * 1000)
+                        if self.karma_quarantine_cooldown_s > 0
+                        else None
+                    )
+                    qkeys = (
+                        self._karma_quarantine_key(tenant_id, slot_id),
+                        self._karma_quarantine_key(tenant_id),
+                    )
+                    qrec = {
+                        "active": True,
+                        "reason": "effect_cb_open",
+                        "debt": debt_str,
+                        "tripped_at_ms": now_ms,
+                        "expires_at_ms": exp_ms,
+                    }
+                    for qk in qkeys:
+                        self.registry.remember(f"karma_quarantine:{qk}", {**qrec, "key": qk})
+                    quarantined = True
+                self.gnosis.record_effect_check(
+                    slot_id=slot_id,
+                    circuit_action=circuit_action,
+                    debt=debt_str,
+                    strict_assurance=strict_mode,
+                    quarantined=quarantined,
+                    quarantine_keys=qkeys,
+                    quarantine_record=qrec,
+                    runner=self.runner,
+                    slot_counts=self._slot_counts(),
+                )
         execution = self._emit(
             slot,
             "task.execution",
