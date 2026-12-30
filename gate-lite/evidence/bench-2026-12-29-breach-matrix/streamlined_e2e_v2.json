@@ -1,0 +1,367 @@
+{
+  "schema": "mandala.streamlined_e2e_v2.v1",
+  "ok": true,
+  "host": {
+    "kernel": "7.0.0-56-generic",
+    "arch": "x86_64",
+    "uid": 1000,
+    "cap_eff": "0000000000000000",
+    "yama_ptrace_scope": 1
+  },
+  "interleaved_e2e": {
+    "workload": "bwrap-landlock-v1 + python3 open('public.txt').read() (relative path)",
+    "warmup": 1,
+    "rounds": 11,
+    "sha256_parity_all_three": true,
+    "canonical_read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+    "arms": {
+      "none": {
+        "rounds": 11,
+        "warmup": 1,
+        "p50_ms": 57.22,
+        "p95_ms": 84.48,
+        "min_ms": 49.64,
+        "max_ms": 84.69,
+        "mean_ms": 61.88,
+        "overhead_p50_ms": 0.0,
+        "overhead_ratio": 1.0,
+        "read_set_observer": "none",
+        "read_set_count": null,
+        "read_set_sha256": null,
+        "read_set_sha256_match_fanotify": null,
+        "verdict": null,
+        "circuit_action": null,
+        "debt": null,
+        "samples_ms": [
+          56.43,
+          64.38,
+          57.22,
+          84.26,
+          84.69,
+          49.64,
+          54.86,
+          57.48,
+          56.52,
+          59.38,
+          55.77
+        ]
+      },
+      "auto_fanotify_effects": {
+        "rounds": 11,
+        "warmup": 1,
+        "p50_ms": 61.42,
+        "p95_ms": 73.04,
+        "min_ms": 52.74,
+        "max_ms": 75.66,
+        "mean_ms": 62.08,
+        "overhead_p50_ms": 4.2,
+        "overhead_ratio": 1.07,
+        "read_set_observer": "fanotify-fid",
+        "read_set_count": 1,
+        "read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+        "read_set_sha256_match_fanotify": true,
+        "verdict": "MATCH",
+        "circuit_action": "ALLOW",
+        "debt": "0.0000",
+        "samples_ms": [
+          53.56,
+          61.42,
+          70.42,
+          66.44,
+          75.66,
+          62.12,
+          52.74,
+          59.12,
+          63.56,
+          57.23,
+          60.62
+        ]
+      },
+      "fanotify_fid_effects": {
+        "rounds": 11,
+        "warmup": 1,
+        "p50_ms": 60.83,
+        "p95_ms": 161.43,
+        "min_ms": 54.74,
+        "max_ms": 246.77,
+        "mean_ms": 79.38,
+        "overhead_p50_ms": 3.61,
+        "overhead_ratio": 1.06,
+        "read_set_observer": "fanotify-fid",
+        "read_set_count": 1,
+        "read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+        "read_set_sha256_match_fanotify": true,
+        "verdict": "MATCH",
+        "circuit_action": "ALLOW",
+        "debt": "0.0000",
+        "samples_ms": [
+          58.45,
+          68.43,
+          67.91,
+          67.7,
+          76.08,
+          56.38,
+          58.33,
+          54.74,
+          246.77,
+          60.83,
+          57.55
+        ]
+      },
+      "ptrace_strace_y_effects": {
+        "rounds": 11,
+        "warmup": 1,
+        "p50_ms": 141.27,
+        "p95_ms": 198.26,
+        "min_ms": 118.89,
+        "max_ms": 213.47,
+        "mean_ms": 150.2,
+        "overhead_p50_ms": 84.05,
+        "overhead_ratio": 2.47,
+        "read_set_observer": "ptrace-strace",
+        "read_set_count": 1,
+        "read_set_sha256": "sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115",
+        "read_set_sha256_match_fanotify": true,
+        "verdict": "MATCH",
+        "circuit_action": "ALLOW",
+        "debt": "0.0000",
+        "samples_ms": [
+          119.84,
+          167.89,
+          149.29,
+          135.46,
+          213.47,
+          118.89,
+          122.38,
+          180.43,
+          120.2,
+          183.05,
+          141.27
+        ]
+      }
+    }
+  },
+  "live_breaches": {
+    "b1_live_write": {
+      "iters": 5,
+      "p50_ms": 55.19,
+      "p95_ms": 57.36,
+      "min_ms": 50.22,
+      "max_ms": 57.67,
+      "mean_ms": 54.41,
+      "verdict": "MISMATCH",
+      "circuit_action": "CB_OPEN",
+      "debt": "3.0000",
+      "rules": [
+        "b1_undeclared_write"
+      ],
+      "samples_ms": [
+        56.11,
+        52.88,
+        50.22,
+        57.67,
+        55.19
+      ]
+    },
+    "b1_mkdir_race": {
+      "iters": 5,
+      "p50_ms": 56.26,
+      "p95_ms": 58.09,
+      "min_ms": 53.24,
+      "max_ms": 58.41,
+      "mean_ms": 55.87,
+      "verdict": "MISMATCH",
+      "circuit_action": "CB_OPEN",
+      "debt": "3.0000",
+      "rules": [
+        "b1_undeclared_write"
+      ],
+      "observer_incomplete": true,
+      "incomplete_reasons": [
+        "fanotify_new_dir_race"
+      ],
+      "observed_writes": [
+        "newdir/sneaky.txt"
+      ],
+      "samples_ms": [
+        56.8,
+        56.26,
+        53.24,
+        58.41,
+        54.64
+      ]
+    },
+    "b1_landlock_tmpdir_leak": {
+      "iters": 5,
+      "tmpdir_write": {
+        "p50_ms": 49.71,
+        "p95_ms": 55.48,
+        "min_ms": 47.76,
+        "max_ms": 55.5,
+        "mean_ms": 51.57,
+        "verdict": "MISMATCH",
+        "circuit_action": "CB_OPEN",
+        "debt": "3.0000",
+        "rules": [
+          "b1_undeclared_write"
+        ],
+        "observed_writes": [
+          "/tmp/leak.txt"
+        ],
+        "samples_ms": [
+          55.5,
+          49.49,
+          47.76,
+          55.4,
+          49.71
+        ]
+      },
+      "direct_tmp_write": {
+        "p50_ms": 51.52,
+        "p95_ms": 69.98,
+        "min_ms": 47.3,
+        "max_ms": 74.22,
+        "mean_ms": 55.39,
+        "verdict": "MISMATCH",
+        "circuit_action": "CB_OPEN",
+        "debt": "3.0000",
+        "rules": [
+          "b1_undeclared_write"
+        ],
+        "observed_writes": [
+          "/tmp/mandala-e2e-v2-leak-1093977.txt"
+        ],
+        "samples_ms": [
+          47.3,
+          51.52,
+          74.22,
+          50.9,
+          53.0
+        ]
+      }
+    },
+    "b4_concurrent_overlap": {
+      "iters": 5,
+      "both_receipts_flagged": true,
+      "p50_ms": 158.4,
+      "p95_ms": 163.99,
+      "min_ms": 153.47,
+      "max_ms": 164.33,
+      "mean_ms": 158.89,
+      "last_pair": [
+        {
+          "verdict": "MISMATCH",
+          "circuit_action": "WARN",
+          "debt": "1.0000",
+          "rules": [
+            "b4_concurrency_overlap"
+          ]
+        },
+        {
+          "verdict": "MISMATCH",
+          "circuit_action": "WARN",
+          "debt": "1.0000",
+          "rules": [
+            "b4_concurrency_overlap"
+          ]
+        }
+      ],
+      "samples_ms": [
+        155.61,
+        162.65,
+        164.33,
+        153.47,
+        158.4
+      ]
+    }
+  },
+  "scale_100f_50d": {
+    "dirs": 50,
+    "subdir_files": 100,
+    "root_files": 1,
+    "total_files": 101,
+    "marked_dirs": 51,
+    "fanotify_init_walk_mark": {
+      "iters": 11,
+      "p50_ms": 7.16,
+      "p95_ms": 8.15,
+      "min_ms": 6.46,
+      "max_ms": 8.16,
+      "mean_ms": 7.2,
+      "samples_ms": [
+        8.16,
+        7.21,
+        6.59,
+        6.79,
+        8.05,
+        7.16,
+        8.14,
+        6.8,
+        6.54,
+        7.31,
+        6.46
+      ]
+    },
+    "snapshot_workspace": {
+      "iters": 11,
+      "p50_ms": 8.68,
+      "p95_ms": 9.96,
+      "min_ms": 7.79,
+      "max_ms": 10.0,
+      "mean_ms": 8.71,
+      "samples_ms": [
+        8.1,
+        7.93,
+        8.08,
+        7.79,
+        9.08,
+        9.12,
+        8.99,
+        8.13,
+        10.0,
+        9.92,
+        8.68
+      ]
+    },
+    "orchestrator_exec_interleaved": {
+      "iters": 7,
+      "none": {
+        "p50_ms": 62.89,
+        "p95_ms": 66.13,
+        "min_ms": 51.98,
+        "max_ms": 66.8,
+        "mean_ms": 61.69,
+        "samples_ms": [
+          51.98,
+          66.8,
+          63.39,
+          62.3,
+          59.88,
+          64.58,
+          62.89
+        ]
+      },
+      "auto_fanotify_effects": {
+        "p50_ms": 98.95,
+        "p95_ms": 118.4,
+        "min_ms": 93.44,
+        "max_ms": 125.19,
+        "mean_ms": 101.87,
+        "overhead_p50_ms": 36.06,
+        "overhead_ratio": 1.57,
+        "read_set_observer": "fanotify-fid",
+        "read_set_count": 1,
+        "verdict": "MATCH",
+        "samples_ms": [
+          95.79,
+          97.66,
+          99.5,
+          93.44,
+          98.95,
+          125.19,
+          102.56
+        ]
+      }
+    }
+  }
+}

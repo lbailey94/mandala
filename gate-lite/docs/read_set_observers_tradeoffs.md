@@ -44,9 +44,56 @@ Why `seccomp-unotify` misses H3 here: cBPF cannot dereference user-space path po
 - **Async & namespace limits**: No synchronous gate (`FAN_OPEN_PERM` requires `CAP_SYS_ADMIN`); events can be dropped on `FAN_Q_OVERFLOW`; and `pid` is reported as `0` when the opener runs inside `bwrap`'s unshared PID namespace.
 - **FD-coverage gaps**: Observes `open` events on marked workspace directory inodes, not `mmap`/reads of pre-opened fds.
 
-## 4. Recommendation
+## 4. Production Wiring & Streamlined Recommendation (Post-`0c4dd54`)
 
-- **Default**: Keep `read_set_observer=none` (`0 ms` overhead).
-- **Unprivileged low-overhead (`<10 ms`) & `ptrace_scope=2` compatible**: `fanotify` (`FAN_REPORT_DFID_NAME` + `FAN_MARK_INODE` tree-walk, `+3.31 ms` p50), explicitly documenting its async/non-recursive/new-subdir-race boundary.
-- **High-assurance unprivileged (`ptrace_scope <= 1`)**: Keep `ptrace-strace` (`--audit-read-set`, `+83.32 ms` p50) as opt-in; use `seccomp-unotify` (`ADDFD`) only if a compiled supervisor + `ptrace_scope <= 1` (or cooperative shared-mem path passing) is acceptable.
-- **Privileged production / VPS tier**: Tetragon eBPF LSM (`CAP_BPF + CAP_PERFMON`) or microVM (`virtio-fs`) for synchronous/non-bypassable coverage without `ptrace_scope` or `FAN_MARK_INODE` limits.
+`seccomp-unotify` is **dropped from the active recommendation/roadmap** (its C supervisor [seccomp_unotify_bench.c](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/seccomp_unotify_bench.c), [bench_streamlined_observers.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/bench_streamlined_observers.py), and [streamlined_observers.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/evidence/bench-2026-12-29-breach-matrix/streamlined_observers.json) remain archived as reproducible evidence):
+
+- **Why `seccomp-unotify` was dropped**:
+  - **1000x `openat()` microbenchmark**: `none=4.97 ms` (`4.97 us/op`) vs `seccomp_c_continue=24.44 ms` (`+19.47 ms`, `~19.47 us/trap` kernel roundtrip floor, `6.74 us/trap` C supervisor).
+  - **E2E `bwrap-landlock-v1` (`none=57.90 ms` p50)**: `fanotify_read_only=56.98 ms` (`-0.92 ms` p50) and `fanotify_rw_mkdir=54.73 ms` (`-3.17 ms` p50) meet H3 (`<10 ms`), whereas `seccomp_c_pre_bwrap_addfd=69.84 ms` (`+11.94 ms`), `seccomp_c_post_bwrap_continue=75.39 ms` (`+17.49 ms`), and `seccomp_c_post_bwrap_addfd=71.62 ms` (`+13.72 ms`) exceed H3 (only `seccomp_c_pre_bwrap_continue=59.88 ms`, `+1.98 ms`, passed H3, and it retains the `CONTINUE` memory-read TOCTOU).
+  - **Yama `ptrace_scope=2` block**: `process_vm_readv` and `/proc/<pid>/mem` still fail with `EPERM` without `CAP_SYS_PTRACE`, so unprivileged `seccomp-unotify` cannot inspect path pointers on hardened hosts.
+
+- **Active Observer Policy**:
+  - **Zero-overhead default**: When `declared_effects` is omitted and `audit_read_set=False`, `read_set_observer` remains `"none"` (`0 ms` overhead).
+  - **Auto-selected `fanotify-fid`**: When `declared_effects` is provided on `SandboxRunner` / `LandlockRunner` and `read_set_observer` is omitted, `Orchestrator.exec_` probes `fanotify_available(...)` and auto-selects `"fanotify-fid"`.
+    - **Unavailable fallback**: Under `strict_assurance=True`, unavailability fails closed *before* spawning or burning the exec JTI (`PolicyError`, `rule="observer_unavailable"`, `target="read_set_observer"`). Under non-strict mode, it falls back to `"none"` with `observer_incomplete=True` and `incomplete_reasons=["fanotify_unavailable"]` (`verdict="INSUFFICIENT_EVIDENCE"`, `circuit_action="WARN"`), while workspace/tmpdir snapshot deltas still run.
+  - **`ptrace-strace` (`strace -y`)**: Kept as opt-in high-assurance fallback (`+106.53 ms` p50 in E2E). Uses `strace -f -qq -y` so relative `openat`/`openat2` calls (`AT_FDCWD<...>`, `chdir`) resolve via the kernel-annotated `= fd</path>` suffix, with raw-byte octal/hex unescaping (`os.fsdecode`) and `<unfinished ...>`/`resumed` stitching.
+  - **Per-run `tmpdir` B1 leak detection (`landlock-wm-v1`)**: For runners exposing a writable tmpdir (`sandbox_class == "landlock"` or custom `writable_tmpdir`), `gate-lite` isolates `$TMPDIR` per run and snapshots it, and attaches a non-recursive `FanotifyObserver("/tmp", walk_subdirs=False)` to catch direct `/tmp/*` writes bypassing `$TMPDIR` as `b1_undeclared_write` (`MISMATCH` / `CB_OPEN`).
+  - **Privileged production / VPS tier**: Tetragon eBPF LSM (`CAP_BPF + CAP_PERFMON`) or microVM (`virtio-fs`) for synchronous/non-bypassable coverage.
+
+## 5. End-to-End v2 Verification & Scale Numbers
+
+Evidence JSON: [streamlined_e2e_v2.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/evidence/bench-2026-12-29-breach-matrix/streamlined_e2e_v2.json)
+Script: [bench_streamlined_e2e_v2.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/bench_streamlined_e2e_v2.py)
+
+### Interleaved `Orchestrator.exec_` (`bwrap-landlock-v1`, warmup=1, rounds=11, relative `open('public.txt').read()`)
+
+| Arm | p50 (ms) | p95 (ms) | Overhead p50 | Ratio | `read_set_count` | Verdict | `sha256` Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `none` (baseline) | 57.22 | 84.48 | 0.00 ms | 1.00x | — | — | — |
+| `auto_fanotify_effects` | 61.42 | 73.04 | **+4.20 ms** | 1.07x | 1 | `MATCH` | **yes** |
+| `fanotify_fid_effects` | 60.83 | 161.43 | **+3.61 ms** | 1.06x | 1 | `MATCH` | **yes** |
+| `ptrace_strace_y_effects` (`strace -y`) | 141.27 | 198.26 | +84.05 ms | 2.47x | 1 | `MATCH` | **yes** |
+
+All three observed arms produced identical `read_set_sha256` (`sha256:2a33f30a2196b81ac2c1d931bae47c61ff19e693d71e6b01286e81591f778115`).
+
+### Live Breach & Overlap Latency (`iters=5` each)
+
+| Scenario | Runner | p50 (ms) | p95 (ms) | Verdict / Action / Debt | Key Detail |
+| --- | --- | ---: | ---: | --- | --- |
+| `b1_live_write` (`dirty.txt`) | `bwrap-landlock-v1` (`rw=True`) | 55.19 | 57.36 | `MISMATCH` / `CB_OPEN` / `3.0000` | `b1_undeclared_write` |
+| `b1_mkdir_race` (`newdir/sneaky.txt`) | `bwrap-landlock-v1` (`rw=True`) | 56.26 | 58.09 | `MISMATCH` / `CB_OPEN` / `3.0000` | Snapshot delta caught write; `observer_incomplete=true` (`fanotify_new_dir_race`) |
+| `b1_landlock_tmpdir_leak` (`$TMPDIR`) | `landlock-wm-v1` (`build-sandbox`) | 49.71 | 55.48 | `MISMATCH` / `CB_OPEN` / `3.0000` | Caught `/tmp/leak.txt` |
+| `b1_landlock_tmpdir_leak` (direct `/tmp`) | `landlock-wm-v1` (`build-sandbox`) | 51.52 | 69.98 | `MISMATCH` / `CB_OPEN` / `3.0000` | Caught direct `/tmp/mandala-e2e-v2-leak-*.txt` |
+| `b4_concurrent_overlap` (2× live) | `bwrap-landlock-v1` (`exclusive`) | 158.40 | 163.99 | `MISMATCH` / `WARN` / `1.0000` | Both receipts flagged `b4_concurrency_overlap` |
+
+### Scale Test (100 files across 50 subdirs + `public.txt`, `marked_dirs=51`)
+
+| Metric | Iters | p50 (ms) | p95 (ms) | Overhead p50 |
+| --- | ---: | ---: | ---: | ---: |
+| `FanotifyObserver(ws, walk_subdirs=True)` | 11 | 7.16 | 8.15 | — |
+| `snapshot_workspace(ws)` (101 files) | 11 | 8.68 | 9.96 | — |
+| `Orchestrator.exec_` (`none`) | 7 | 62.89 | 66.13 | baseline |
+| `Orchestrator.exec_` (`auto_fanotify_effects`) | 7 | 98.95 | 118.40 | **+36.06 ms** (1.57x) |
+
+Tree-walk marking and pre/post workspace snapshotting dominate overhead on larger workspaces (`+36.06 ms` at 101 files / 51 dirs, vs `+4.20 ms` on a single-directory workspace).

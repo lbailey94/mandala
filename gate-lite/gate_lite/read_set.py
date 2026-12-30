@@ -29,12 +29,32 @@ from continuity_receipt.canon import canonical_bytes, sha256_prefixed
 
 # Matches lines like:
 #   12345 openat(AT_FDCWD, "/workspace/secret.txt", O_RDONLY|O_CLOEXEC) = 3
-#   12345 openat2(AT_FDCWD, "/workspace/a.txt", {flags=O_RDONLY, ...}, 24) = 4
+#   12345 openat(AT_FDCWD</workspace>, "public.txt", O_RDONLY|O_CLOEXEC) = 3</workspace/public.txt>
+#   12345 openat2(AT_FDCWD, "/workspace/a.txt", {flags=O_RDONLY, ...}, 24) = 4</workspace/a.txt>
 _OPENAT_RE = re.compile(
-    r'^(?:\[pid\s+\d+\]\s+|\d+\s+)?openat2?\([^,]+,\s*"((?:[^"\\]|\\.)*)",\s*(.*?)\)\s*=\s*(\d+)\b'
+    r'^(?:\[pid\s+\d+\]\s+|\d+\s+)?openat2?\((?:AT_FDCWD|\d+)(?:<[^>]*>)?,\s*"((?:[^"\\]|\\.)*)",\s*(.*?)\)\s*=\s*(\d+)(?:<([^>\n]*)>)?'
+)
+_UNFINISHED_RE = re.compile(
+    r'^(\[pid\s+\d+\]\s+|\d+\s+)?(openat2?\(.*?)\s*<unfinished \.\.\.>$'
+)
+_RESUMED_RE = re.compile(
+    r'^(\[pid\s+\d+\]\s+|\d+\s+)?<\.\.\.\s+openat2?\s+resumed>\s*(.*)$'
 )
 _WRITE_ONLY_RE = re.compile(r"\bO_WRONLY\b")
 _DIRECTORY_RE = re.compile(r"\bO_DIRECTORY\b")
+_STRACE_ESCAPE_RE = re.compile(r'\\([0-7]{1,3}|x[0-9a-fA-F]{2}|.)')
+_C_ESCAPES: dict[str, bytes] = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    "\\": b"\\",
+    '"': b'"',
+    "'": b"'",
+}
 
 ENFORCER_TIER_BY_CLASS: dict[str, str] = {
     "landlock": "landlock-only",
@@ -62,7 +82,26 @@ def _sha256_file(path: Path) -> tuple[str, int]:
 
 
 def _unescape_strace_path(raw: str) -> str:
-    return raw.encode("latin-1").decode("unicode_escape")
+    if "\\" not in raw:
+        return raw
+    out = bytearray()
+    pos = 0
+    for m in _STRACE_ESCAPE_RE.finditer(raw):
+        if m.start() > pos:
+            out.extend(raw[pos : m.start()].encode("utf-8", errors="surrogateescape"))
+        esc = m.group(1)
+        if esc[0] in "01234567":
+            out.append(int(esc, 8) & 0xFF)
+        elif esc[0] == "x":
+            out.append(int(esc[1:], 16) & 0xFF)
+        elif esc in _C_ESCAPES:
+            out.extend(_C_ESCAPES[esc])
+        else:
+            out.extend(esc.encode("utf-8", errors="surrogateescape"))
+        pos = m.end()
+    if pos < len(raw):
+        out.extend(raw[pos:].encode("utf-8", errors="surrogateescape"))
+    return os.fsdecode(bytes(out))
 
 
 def parse_read_set_from_strace(
@@ -75,20 +114,41 @@ def parse_read_set_from_strace(
     ws_resolved = Path(host_workspace).resolve()
     seen: set[str] = set()
     entries: list[dict[str, Any]] = []
-    prefix = mount_prefix.rstrip("/") + "/"
+    prefixes = [mount_prefix.rstrip("/") + "/"]
+    ws_prefix = str(ws_resolved).rstrip("/") + "/"
+    if ws_prefix not in prefixes:
+        prefixes.append(ws_prefix)
+    pending_by_pid: dict[str, str] = {}
 
-    for line in strace_log.splitlines():
-        m = _OPENAT_RE.match(line.strip())
+    for raw_line in strace_log.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_unfin = _UNFINISHED_RE.match(line)
+        if m_unfin:
+            pid_key = (m_unfin.group(1) or "").strip()
+            pending_by_pid[pid_key] = (m_unfin.group(1) or "") + m_unfin.group(2)
+            continue
+        m_res = _RESUMED_RE.match(line)
+        if m_res:
+            pid_key = (m_res.group(1) or "").strip()
+            prefix_part = pending_by_pid.pop(pid_key, None)
+            if prefix_part is None:
+                continue
+            line = prefix_part + m_res.group(2)
+        m = _OPENAT_RE.match(line)
         if not m:
             continue
-        raw_path, flags, _fd = m.group(1), m.group(2), m.group(3)
+        raw_path, flags, _fd, raw_fd_path = m.group(1), m.group(2), m.group(3), m.group(4)
         if _WRITE_ONLY_RE.search(flags) or _DIRECTORY_RE.search(flags):
             continue
-        path_str = _unescape_strace_path(raw_path)
-        if not path_str.startswith(prefix):
-            continue
-        rel = os.path.normpath(path_str[len(prefix):])
-        if rel in (".", "") or rel.startswith("..") or rel in seen:
+        path_str = _unescape_strace_path(raw_fd_path if raw_fd_path else raw_path)
+        rel: str | None = None
+        for p in prefixes:
+            if path_str.startswith(p):
+                rel = os.path.normpath(path_str[len(p):])
+                break
+        if rel is None or rel in (".", "") or rel.startswith("..") or rel in seen:
             continue
         host_file = (ws_resolved / rel).resolve()
         if ws_resolved not in host_file.parents or not host_file.is_file():
@@ -114,6 +174,7 @@ def build_strace_argv(inner_argv: list[str], trace_path: Path) -> list[str]:
         "strace",
         "-f",
         "-qq",
+        "-y",
         "-e",
         "trace=openat,openat2",
         "-s",

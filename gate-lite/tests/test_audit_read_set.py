@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from gate_lite.dual_verify import verify_bundle_dual
+from gate_lite.fanotify_observer import fanotify_available
 from gate_lite.orchestrator import Orchestrator, build_runner
 from gate_lite.read_set import (
     compute_read_set_commitment,
@@ -139,6 +140,71 @@ class TestAuditReadSet(unittest.TestCase):
                     dual = verify_bundle_dual(bundle, require_rust=False)
                     self.assertEqual(dual["verdict"], "TRUSTED")
                     self.assertIn("chain_head", bundle)
+            finally:
+                orch.registry.close()
+
+    def test_parse_read_set_strace_y_relative_utf8_spaces_unfinished_and_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "public.txt").write_text("pub", encoding="utf-8")
+            (ws / "sub").mkdir()
+            (ws / "sub" / "nested.txt").write_text("nest", encoding="utf-8")
+            (ws / "café.txt").write_text("coffee", encoding="utf-8")
+            (ws / "hello world.txt").write_text("hi", encoding="utf-8")
+            (ws / "legacy.txt").write_text("old", encoding="utf-8")
+            trace = "\n".join([
+                '101 openat(AT_FDCWD</workspace>, "public.txt", O_RDONLY|O_CLOEXEC) = 3</workspace/public.txt>',
+                '101 openat(AT_FDCWD</workspace/sub>, "nested.txt", O_RDONLY|O_CLOEXEC) = 4</workspace/sub/nested.txt>',
+                r'101 openat(AT_FDCWD</workspace, dir>, "caf\303\251.txt", O_RDONLY) = 5</workspace/caf\303\251.txt>',
+                '102 openat(AT_FDCWD</workspace>, "hello world.txt", O_RDONLY <unfinished ...>',
+                '102 <... openat resumed>) = 6</workspace/hello world.txt>',
+                f'103 openat2(AT_FDCWD, "{ws}/legacy.txt", {{flags=O_RDONLY}}, 24) = 7',
+            ])
+            entries = parse_read_set_from_strace(trace, host_workspace=ws)
+            self.assertEqual(
+                [e["relpath"] for e in entries],
+                ["café.txt", "hello world.txt", "legacy.txt", "public.txt", "sub/nested.txt"],
+            )
+
+    @unittest.skipUnless(_can_run_bwrap_landlock(), "bwrap-landlock-v1 or strace unavailable")
+    def test_live_relative_open_matches_fanotify_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            if not fanotify_available(tmp_path):
+                self.skipTest("fanotify FAN_REPORT_DFID_NAME unavailable unprivileged")
+            runner = build_runner(str(RUNNER_BWRAP_LANDLOCK), slice_mode=False, sandbox_class="bwrap-landlock")
+            orch = Orchestrator(tmp_path / "state", gate_id="rel-parity", runner=runner)
+            try:
+                orch.add_tenant("t", [AGENT_DID])
+                code = (
+                    "import os\n"
+                    "open('public.txt').read()\n"
+                    "os.chdir('sub')\n"
+                    "open('nested.txt').read()\n"
+                )
+                payload = json.dumps({
+                    "program": "/usr/bin/python3",
+                    "args": ["-c", code],
+                    "net": False,
+                    "rw": False,
+                })
+
+                def _run(obs: str) -> dict:
+                    p = orch.pass_("t", AGENT_DID)
+                    ws = orch.workspaces_dir / p["slot_id"]
+                    ws.mkdir(parents=True, exist_ok=True)
+                    (ws / "public.txt").write_text("PUBLIC\n", encoding="utf-8")
+                    (ws / "sub").mkdir()
+                    (ws / "sub" / "nested.txt").write_text("NESTED\n", encoding="utf-8")
+                    orch.exec_("t", p["slot_id"], payload, token=p["token"], read_set_observer=obs)
+                    b = orch.receipt(orch.terminate("t", p["slot_id"])["task_id"])
+                    return next(r["body"] for r in b["receipts"] if r["type"] == "task.execution")
+
+                eb_strace = _run("ptrace-strace")
+                eb_fan = _run("fanotify-fid")
+                self.assertEqual(eb_strace["read_set_count"], 2)
+                self.assertEqual(eb_fan["read_set_count"], 2)
+                self.assertEqual(eb_strace["read_set_sha256"], eb_fan["read_set_sha256"])
             finally:
                 orch.registry.close()
 

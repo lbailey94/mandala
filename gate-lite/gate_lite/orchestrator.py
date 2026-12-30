@@ -22,8 +22,11 @@ from pathlib import Path
 from . import trace_guard
 from .errors import PreflightError
 from .fanotify_observer import (
+    FAN_CREATE,
+    FAN_WRITE_MASK,
     FanotifyObserver,
     diff_workspace_snapshots,
+    fanotify_available,
     snapshot_workspace,
 )
 from .gnosis import GnosisTelemetry
@@ -893,6 +896,11 @@ class SandboxRunner:
         finally:
             shutil.rmtree(log_dir, ignore_errors=True)
 
+    @property
+    def exposes_writable_tmpdir(self) -> bool:
+        """True when the sandbox leaves a host-writable tmpdir (e.g. Landlock-only)."""
+        return self.sandbox_class == "landlock"
+
     def run(
         self,
         slot: dict,
@@ -901,6 +909,7 @@ class SandboxRunner:
         *,
         audit_read_set: bool = False,
         read_set_observer: str | None = None,
+        track_tmpdir_writes: bool = False,
     ) -> ExecResult:
         self._require_profile()
         if read_set_observer is None:
@@ -919,6 +928,10 @@ class SandboxRunner:
         trace_path: Path | None = None
         argv_override: list[str] | None = None
         fan_obs: FanotifyObserver | None = None
+        run_tmpdir: Path | None = None
+        before_tmp_snap: dict = {}
+        before_tmp_names: set[str] = set()
+        tmp_fan_obs: FanotifyObserver | None = None
         if obs_mode == "ptrace-strace":
             trace_path = make_trace_tempfile()
             try:
@@ -932,6 +945,15 @@ class SandboxRunner:
                 raise ValueError("fanotify-fid observer requires a slot workspace")
             fan_obs = FanotifyObserver(Path(ws_dir), walk_subdirs=True)
         try:
+            if track_tmpdir_writes and self.exposes_writable_tmpdir:
+                run_tmpdir = Path(tempfile.mkdtemp(prefix="mandala-run-tmp-", dir="/tmp"))
+                env = {**os.environ, **(env or {}), "TMPDIR": str(run_tmpdir)}
+                before_tmp_snap = snapshot_workspace(run_tmpdir)
+                tmp_root = Path("/tmp")
+                if tmp_root.is_dir():
+                    before_tmp_names = set(os.listdir(tmp_root))
+                    if fanotify_available(tmp_root):
+                        tmp_fan_obs = FanotifyObserver(tmp_root, walk_subdirs=False)
             if argv_override is not None:
                 proc = self._popen(slot, plan, env=env, argv_override=argv_override)
             else:
@@ -985,6 +1007,31 @@ class SandboxRunner:
                     reasons.append("fanotify_new_dir_race")
                 obs_incomplete = bool(reasons)
                 incomplete_reasons = tuple(reasons)
+            tmp_writes: set[str] = set()
+            if run_tmpdir is not None:
+                after_tmp_snap = snapshot_workspace(run_tmpdir)
+                tmp_writes.update(
+                    diff_workspace_snapshots(before_tmp_snap, after_tmp_snap, prefix="/tmp/")
+                )
+            if tmp_fan_obs is not None:
+                for ev in tmp_fan_obs.drain_events():
+                    name = ev.get("name") or ""
+                    if (
+                        not name
+                        or ev.get("ondir")
+                        or not ev.get("dir_resolved")
+                        or name.startswith(
+                            ("mandala-run-tmp-", "mandala-readset-", "mandala-egress-log-")
+                        )
+                    ):
+                        continue
+                    if (ev.get("mask", 0) & FAN_WRITE_MASK) and (
+                        name not in before_tmp_names
+                        or bool(ev.get("mask", 0) & FAN_CREATE)
+                    ):
+                        tmp_writes.add(f"/tmp/{name}")
+            if tmp_writes:
+                ws_writes = tuple(sorted(set(ws_writes) | tmp_writes))
             return self._result(
                 plan,
                 exit_code,
@@ -1005,6 +1052,10 @@ class SandboxRunner:
                 trace_path.unlink(missing_ok=True)
             if fan_obs is not None:
                 fan_obs.close()
+            if tmp_fan_obs is not None:
+                tmp_fan_obs.close()
+            if run_tmpdir is not None:
+                shutil.rmtree(run_tmpdir, ignore_errors=True)
 
 
 class LandlockRunner(SandboxRunner):
@@ -2459,6 +2510,45 @@ class Orchestrator:
                         target=str(plan.get("program", "unknown")),
                         trace_step=trace_step,
                     )
+        strict_mode = bool(
+            strict_assurance
+            or (isinstance(slot_policy, dict) and slot_policy.get("strict_assurance"))
+        )
+        auto_observer_incomplete_reasons: list[str] = []
+        auto_selected_fanotify = False
+        ws_dir = self.workspaces_dir / slot_id
+        if (
+            read_set_observer is None
+            and not audit_read_set
+            and effective_declared_effects is not None
+            and type(self.runner) in (SandboxRunner, LandlockRunner)
+        ):
+            probe_dir = ws_dir if ws_dir.is_dir() else self.workspaces_dir
+            if fanotify_available(probe_dir):
+                read_set_observer = "fanotify-fid"
+                auto_selected_fanotify = True
+            elif strict_mode:
+                self.gnosis.record_denial(
+                    rule="observer_unavailable",
+                    scope="read_set_observer",
+                    runner=self.runner,
+                    slot_counts=self._slot_counts(),
+                )
+                raise PolicyError(
+                    "fanotify-fid observer unavailable under strict_assurance",
+                    rule="observer_unavailable",
+                    target="read_set_observer",
+                    trace_step={
+                        "type": "effect_check",
+                        "target": "read_set_observer",
+                        "ok": False,
+                        "property": "EffectObservability",
+                        "detail": "fanotify_unavailable",
+                    },
+                )
+            else:
+                read_set_observer = "none"
+                auto_observer_incomplete_reasons.append("fanotify_unavailable")
         previous_state = slot["state"]
         jti = self._consume_exec_jti(claims, slot_id)
 
@@ -2517,7 +2607,6 @@ class Orchestrator:
             self._journal_run(slot_id, pid, pgid, unit, generation)
 
         run_slot = dict(slot)
-        ws_dir = self.workspaces_dir / slot_id
         run_slot["workspace"] = str(ws_dir)
         vishnu_checkpoint = (
             self._capture_git_checkpoint(slot_id, f"pre-gen{generation}")
@@ -2530,6 +2619,12 @@ class Orchestrator:
             or (read_set_observer is not None and read_set_observer != "none")
         )
         before_snap = snapshot_workspace(ws_dir) if track_fs_delta else {}
+        runner_tmpdir = getattr(self.runner, "writable_tmpdir", None)
+        before_runner_tmp_snap = (
+            snapshot_workspace(runner_tmpdir)
+            if (track_fs_delta and runner_tmpdir is not None)
+            else {}
+        )
         run_token = uuid.uuid4().hex
         overlap_flag = [False]
         with self._exec_lock:
@@ -2544,13 +2639,51 @@ class Orchestrator:
             # use the same reservation/token cleanup as runner pre-start errors.
             runner_profile = self.runner.profile_for(run_slot, payload_ref) if isinstance(self.runner, SandboxRunner) else None
             if type(self.runner) in (SandboxRunner, LandlockRunner):
-                result = self.runner.run(
-                    run_slot,
-                    payload_ref,
-                    on_spawn=on_spawn,
-                    audit_read_set=audit_read_set,
-                    read_set_observer=read_set_observer,
-                )
+                try:
+                    result = self.runner.run(
+                        run_slot,
+                        payload_ref,
+                        on_spawn=on_spawn,
+                        audit_read_set=audit_read_set,
+                        read_set_observer=read_set_observer,
+                        track_tmpdir_writes=track_fs_delta,
+                    )
+                except OSError as exc:
+                    if not auto_selected_fanotify or self.active_run(slot_id) is not None:
+                        raise
+                    if strict_mode:
+                        if self.active_run(slot_id) is None:
+                            self.registry.cas_slot(
+                                slot_id, (STARTING_STATE,), {"state": previous_state}
+                            )
+                            self.registry.release_jti(jti)
+                        self.gnosis.record_denial(
+                            rule="observer_unavailable",
+                            scope="read_set_observer",
+                            runner=self.runner,
+                            slot_counts=self._slot_counts(),
+                        )
+                        raise PolicyError(
+                            f"fanotify-fid observer failed under strict_assurance: {exc}",
+                            rule="observer_unavailable",
+                            target="read_set_observer",
+                            trace_step={
+                                "type": "effect_check",
+                                "target": "read_set_observer",
+                                "ok": False,
+                                "property": "EffectObservability",
+                                "detail": "fanotify_unavailable",
+                            },
+                        ) from exc
+                    auto_observer_incomplete_reasons.append("fanotify_unavailable")
+                    result = self.runner.run(
+                        run_slot,
+                        payload_ref,
+                        on_spawn=on_spawn,
+                        audit_read_set=audit_read_set,
+                        read_set_observer="none",
+                        track_tmpdir_writes=track_fs_delta,
+                    )
             elif audit_read_set:
                 result = self.runner.run(
                     run_slot,
@@ -2579,10 +2712,17 @@ class Orchestrator:
 
         if track_fs_delta:
             after_snap = snapshot_workspace(ws_dir)
-            snap_writes = diff_workspace_snapshots(before_snap, after_snap)
+            snap_writes = set(diff_workspace_snapshots(before_snap, after_snap))
+            if runner_tmpdir is not None:
+                after_runner_tmp_snap = snapshot_workspace(runner_tmpdir)
+                snap_writes.update(
+                    diff_workspace_snapshots(
+                        before_runner_tmp_snap, after_runner_tmp_snap, prefix="/tmp/"
+                    )
+                )
             if snap_writes:
                 result.write_paths = tuple(
-                    sorted(set(getattr(result, "write_paths", ()) or ()) | set(snap_writes))
+                    sorted(set(getattr(result, "write_paths", ()) or ()) | snap_writes)
                 )
         if overlap_flag[0]:
             result.concurrent_overlap = True
@@ -2673,8 +2813,8 @@ class Orchestrator:
                 enforcer_tier=execution_body["enforcer_tier"],
                 declared_effect_sha256=claims.get("declared_effect_sha256"),
                 strict_assurance=strict_mode,
-                observer_incomplete=bool(getattr(result, "observer_incomplete", False)),
-                incomplete_reasons=tuple(getattr(result, "incomplete_reasons", ()) or ()),
+                observer_incomplete=bool(getattr(result, "observer_incomplete", False)) or bool(auto_observer_incomplete_reasons),
+                incomplete_reasons=tuple(getattr(result, "incomplete_reasons", ()) or ()) + tuple(auto_observer_incomplete_reasons),
             )
             effect_check = build_effect_check_envelope(
                 declared_sig, observed_effects
