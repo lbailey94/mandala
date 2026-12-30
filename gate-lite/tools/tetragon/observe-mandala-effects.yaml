@@ -1,0 +1,77 @@
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "observe-mandala-effects"
+spec:
+  # Wave C observe-only TracingPolicy template for privileged VPS hosts.
+  # Closes unprivileged fanotify gaps (mkdir-race, async FAN_Q_OVERFLOW, pid=0)
+  # with zero Yama ptrace_scope conflict. Strictly observe-only (zero Override,
+  # Sigkill, or Signal actions) per Yama v0 discipline.
+  kprobes:
+  - call: "security_file_open"
+    syscall: false
+    args:
+    - index: 0
+      type: "file"
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: "Prefix"
+        values:
+        - "/workspace/"
+        - "/tmp/"
+        - "/etc/shadow"
+        - "/etc/gshadow"
+  - call: "security_inode_create"
+    syscall: false
+    args:
+    - index: 1
+      type: "dentry"
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: "Prefix"
+        values:
+        - "/workspace/"
+        - "/tmp/"
+  - call: "security_inode_mkdir"
+    syscall: false
+    args:
+    - index: 1
+      type: "dentry"
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: "Prefix"
+        values:
+        - "/workspace/"
+        - "/tmp/"
+  - call: "security_inode_unlink"
+    syscall: false
+    args:
+    - index: 1
+      type: "dentry"
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: "Prefix"
+        values:
+        - "/workspace/"
+        - "/tmp/"
+  - call: "security_inode_rename"
+    syscall: false
+    args:
+    - index: 1
+      type: "dentry"
+    selectors:
+    - matchArgs:
+      - index: 1
+        operator: "Prefix"
+        values:
+        - "/workspace/"
+        - "/tmp/"
+  - call: "tcp_connect"
+    syscall: false
+    args:
+    - index: 0
+      type: "sock"

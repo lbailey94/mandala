@@ -25,6 +25,7 @@ from .fanotify_observer import (
     FAN_CREATE,
     FAN_WRITE_MASK,
     FanotifyObserver,
+    FanotifyObserverCache,
     diff_workspace_snapshots,
     fanotify_available,
     snapshot_workspace,
@@ -619,6 +620,7 @@ class SandboxRunner:
         self._observed_class = self.sandbox_class
         self._observed_profile_id = self.profile_id
         self._observed_profile_status = self.profile_status
+        self._fanotify_ro_cache = FanotifyObserverCache(max_entries=16)
 
     @staticmethod
     def _digest(path: str) -> str:
@@ -932,6 +934,10 @@ class SandboxRunner:
         before_tmp_snap: dict = {}
         before_tmp_names: set[str] = set()
         tmp_fan_obs: FanotifyObserver | None = None
+        fan_obs_cached = False
+        ro_cache: FanotifyObserverCache | None = None
+        obs_incomplete = False
+        ws_writes: tuple[str, ...] = ()
         if obs_mode == "ptrace-strace":
             trace_path = make_trace_tempfile()
             try:
@@ -943,7 +949,15 @@ class SandboxRunner:
             ws_dir = plan.get("workspace")
             if not ws_dir:
                 raise ValueError("fanotify-fid observer requires a slot workspace")
-            fan_obs = FanotifyObserver(Path(ws_dir), walk_subdirs=True)
+            if plan.get("rw") is False:
+                ro_cache = getattr(self, "_fanotify_ro_cache", None)
+                if ro_cache is not None:
+                    fan_obs = ro_cache.checkout(ws_dir, walk_subdirs=True)
+                    fan_obs_cached = True
+                else:
+                    fan_obs = FanotifyObserver(ws_dir, walk_subdirs=True)
+            else:
+                fan_obs = FanotifyObserver(ws_dir, walk_subdirs=True)
         try:
             if track_tmpdir_writes and self.exposes_writable_tmpdir:
                 run_tmpdir = Path(tempfile.mkdtemp(prefix="mandala-run-tmp-", dir="/tmp"))
@@ -1051,7 +1065,13 @@ class SandboxRunner:
             if trace_path is not None:
                 trace_path.unlink(missing_ok=True)
             if fan_obs is not None:
-                fan_obs.close()
+                if fan_obs_cached and ro_cache is not None:
+                    ro_cache.release(
+                        fan_obs,
+                        reusable=(plan.get("rw") is False and not obs_incomplete and not ws_writes),
+                    )
+                else:
+                    fan_obs.close()
             if tmp_fan_obs is not None:
                 tmp_fan_obs.close()
             if run_tmpdir is not None:
