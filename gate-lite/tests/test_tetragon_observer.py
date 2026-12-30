@@ -53,6 +53,58 @@ spec:
         self.assertFalse(res_bad["ok"])
         self.assertIn("Override", res_bad["enforcing_actions"])
 
+        for variant in (
+            "- action: Override  # inline comment",
+            "- {action: Override}",
+            "- {matchArgs: [], action: Sigkill}",
+        ):
+            res_var = validate_tracing_policy_yaml(
+                f"apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nspec:\n  kprobes:\n  - call: security_file_open\n    selectors:\n    - matchActions:\n      {variant}\n",
+                observe_only=True,
+            )
+            self.assertFalse(res_var["ok"], variant)
+            self.assertTrue(res_var["enforcing_actions"], variant)
+
+        commented_yaml = "apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\n# - action: Override\n"
+        self.assertTrue(validate_tracing_policy_yaml(commented_yaml, observe_only=True)["ok"])
+
+    def test_strict_int_pid_and_normalized_tmp_traversal(self) -> None:
+        events = [
+            {
+                "process_kprobe": {
+                    "process": {"exec_id": "b1", "pid": True},
+                    "function_name": "security_file_open",
+                    "args": [{"file_arg": {"path": "/workspace/secret.txt", "permission": "MAY_READ"}}],
+                }
+            },
+            {
+                "process_kprobe": {
+                    "process": {"exec_id": "ok", "pid": 42},
+                    "function_name": "security_inode_create",
+                    "args": [{"path_arg": {"path": "/workspace/../tmp/evil.txt"}}],
+                }
+            },
+            {
+                "process_kprobe": {
+                    "process": {"exec_id": "ok", "pid": 42},
+                    "function_name": "security_file_open",
+                    "args": [{"file_arg": {"path": "/workspace/../etc/shadow", "permission": "MAY_READ"}}],
+                }
+            },
+        ]
+        summary_bool = TetragonEventAdapter(allowed_pids={1}, hash_workspace_reads=False).parse_lines(
+            json.dumps(e) for e in events
+        )
+        self.assertEqual(summary_bool.read_paths, ())
+        self.assertEqual(summary_bool.pids, ())
+
+        summary_norm = TetragonEventAdapter(allowed_pids={42}, hash_workspace_reads=False).parse_lines(
+            json.dumps(e) for e in events
+        )
+        self.assertIn("/tmp/evil.txt", summary_norm.write_paths)
+        self.assertIn("/etc/shadow", summary_norm.outside_read_paths)
+        self.assertEqual(summary_norm.pids, (42,))
+
     def test_parse_real_shadow_fixture(self) -> None:
         lines = FIXTURE_SHADOW.read_text(encoding="utf-8").splitlines()
         adapter = TetragonEventAdapter()

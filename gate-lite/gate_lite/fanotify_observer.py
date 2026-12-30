@@ -249,7 +249,8 @@ class FanotifyObserver:
         elif resolved.startswith(self._root_prefix):
             rel_dir = resolved[len(self._root_prefix) :].replace(os.sep, "/")
         else:
-            rel_dir = ""
+            # Never mark or map external symlink targets to the workspace root.
+            return
         self._mark_dir_fast(resolved, rel_dir, ignore_missing=ignore_missing)
 
     def _mark_tree(self, *, walk_subdirs: bool) -> None:
@@ -363,8 +364,11 @@ class FanotifyObserver:
                     info_type, _pad, info_len = unpack_meta(_FAN_INFO_HDR_FMT, buf, info_off)
                     if info_len < 4 or info_off + info_len > ev_end:
                         break
-                    if info_type == FAN_EVENT_INFO_TYPE_DFID_NAME and info_off + 20 <= ev_end:
+                    if info_type == FAN_EVENT_INFO_TYPE_DFID_NAME and info_len >= 20 and info_off + 20 <= ev_end:
                         hbytes, htype = unpack_meta(_HANDLE_HDR_FMT, buf, info_off + 12)
+                        if info_off + 20 + hbytes > info_off + info_len:
+                            info_off += info_len
+                            continue
                         fh_blob = (
                             buf[info_off + 12 : info_off + 20]
                             + buf[info_off + 20 : info_off + 20 + hbytes]
@@ -380,7 +384,7 @@ class FanotifyObserver:
                                 if mask & (FAN_CREATE | FAN_MOVED_TO):
                                     self.new_dir_race = True
                                     target = parent_dir / name
-                                    if target.is_dir():
+                                    if not target.is_symlink() and target.is_dir():
                                         self._mark_dir(target, ignore_missing=True)
                             elif relpath is not None:
                                 if mask & FAN_WRITE_MASK:

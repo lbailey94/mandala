@@ -104,6 +104,9 @@ def validate_effect_check(effect_check: dict[str, Any]) -> list[str]:
             if not isinstance(v.get("breach_class"), str) or not v.get("breach_class"):
                 errors.append(f"violation_{i}_missing_breach_class")
 
+    if "observer_incomplete" in effect_check and not isinstance(effect_check["observer_incomplete"], bool):
+        errors.append(f"invalid_observer_incomplete:{effect_check['observer_incomplete']!r}")
+
     # Cross-check verdict/action/debt consistency.
     if verdict == "MATCH":
         if action != "ALLOW":
@@ -117,6 +120,11 @@ def validate_effect_check(effect_check: dict[str, Any]) -> list[str]:
             errors.append("mismatch_without_violations")
         if action == "ALLOW":
             errors.append("mismatch_cannot_allow")
+        if debt_str == "0.0000":
+            errors.append("mismatch_zero_debt")
+    elif verdict == "INSUFFICIENT_EVIDENCE":
+        if action == "ALLOW":
+            errors.append("insufficient_evidence_cannot_allow")
 
     return errors
 

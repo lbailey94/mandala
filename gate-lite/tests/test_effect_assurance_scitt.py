@@ -112,6 +112,18 @@ class TestEffectAssuranceScitt(unittest.TestCase):
         bad_mismatch["violations"] = []
         self.assertIn("mismatch_without_violations", validate_effect_check(bad_mismatch))
 
+        zero_debt_mismatch = _mismatch_ec()
+        zero_debt_mismatch["debt"] = "0.0000"
+        self.assertIn("mismatch_zero_debt", validate_effect_check(zero_debt_mismatch))
+
+        allow_insuff = _insufficient_ec()
+        allow_insuff["circuit_action"] = "ALLOW"
+        self.assertIn("insufficient_evidence_cannot_allow", validate_effect_check(allow_insuff))
+
+        bad_bool = _match_ec()
+        bad_bool["observer_incomplete"] = "false"
+        self.assertTrue(any("invalid_observer_incomplete" in e for e in validate_effect_check(bad_bool)))
+
     def test_extract_attach_and_scitt_statement(self) -> None:
         bundle = {"receipts": [{"type": "task.execution", "body": {"effect_check": _match_ec()}}]}
         self.assertEqual(extract_execution_effect_check(bundle), _match_ec())

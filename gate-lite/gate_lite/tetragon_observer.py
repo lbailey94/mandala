@@ -44,7 +44,36 @@ ENFORCING_ACTIONS: tuple[str, ...] = ("Override", "Sigkill", "Signal")
 _WRITE_PERM_TOKENS: frozenset[str] = frozenset(
     {"MAY_WRITE", "MAY_APPEND", "O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC"}
 )
-_ACTION_RE = re.compile(r"^\s*(?:-\s+)?action\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", re.MULTILINE)
+_ACTION_RE = re.compile(
+    r"(?:^\s*(?:-\s+)?|\{\s*|,\s*)action\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?(?=\s*[,}]|\s*$)",
+    re.MULTILINE,
+)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip unquoted `# ...` YAML comments from a single line."""
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            continue
+        if ch == "#" and quote is None:
+            return line[:i]
+    return line
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 _CALL_RE = re.compile(r"^\s*-\s*call\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", re.MULTILINE)
 _KIND_RE = re.compile(r"^\s*kind\s*:\s*['\"]?([A-Za-z0-9_]+)['\"]?\s*$", re.MULTILINE)
 _APIVERSION_RE = re.compile(r"^\s*apiVersion\s*:\s*['\"]?([A-Za-z0-9_./]+)['\"]?\s*$", re.MULTILINE)
@@ -147,8 +176,9 @@ def validate_tracing_policy_yaml(
     if kind not in ("TracingPolicy", "TracingPolicyNamespaced"):
         errors.append(f"unexpected kind: {kind!r}")
 
-    hooks = sorted(set(_CALL_RE.findall(yaml_text)))
-    actions = sorted(set(_ACTION_RE.findall(yaml_text)))
+    stripped_yaml = "\n".join(_strip_yaml_comment(ln) for ln in yaml_text.splitlines())
+    hooks = sorted(set(_CALL_RE.findall(stripped_yaml)))
+    actions = sorted(set(_ACTION_RE.findall(stripped_yaml)))
     enforcing_found = [a for a in actions if a in ENFORCING_ACTIONS]
     if observe_only and enforcing_found:
         errors.append(f"observe-only policy contains enforcing actions: {enforcing_found}")
@@ -309,7 +339,7 @@ class TetragonEventAdapter:
                 return False
         if self.allowed_pids is not None:
             pid = proc.get("pid")
-            if not isinstance(pid, int) or pid not in self.allowed_pids:
+            if not _is_strict_int(pid) or pid not in self.allowed_pids:
                 return False
         return True
 
@@ -344,9 +374,9 @@ class TetragonEventAdapter:
 
             if "lost_events" in ev or "lost" in ev:
                 cnt = ev.get("lost_events")
-                if not isinstance(cnt, int):
+                if not _is_strict_int(cnt):
                     cnt = ev.get("lost")
-                lost_events += int(cnt) if isinstance(cnt, int) and cnt > 0 else 1
+                lost_events += cnt if _is_strict_int(cnt) and cnt > 0 else 1
                 continue
 
             if "process_exec" in ev and isinstance(ev["process_exec"], dict):
@@ -355,7 +385,7 @@ class TetragonEventAdapter:
                 if isinstance(proc, dict) and self._matches_scope(proc):
                     if isinstance(proc.get("exec_id"), str):
                         exec_ids.add(proc["exec_id"])
-                    if isinstance(proc.get("pid"), int):
+                    if _is_strict_int(proc.get("pid")):
                         pids.add(proc["pid"])
                 continue
 
@@ -368,7 +398,7 @@ class TetragonEventAdapter:
             kprobe_events += 1
             if isinstance(proc.get("exec_id"), str):
                 exec_ids.add(proc["exec_id"])
-            if isinstance(proc.get("pid"), int):
+            if _is_strict_int(proc.get("pid")):
                 pids.add(proc["pid"])
 
             fn_name = str(kp.get("function_name") or "")
@@ -404,10 +434,13 @@ class TetragonEventAdapter:
                 else:
                     reads.add(rel)
             else:
-                if is_write and path_str.startswith("/tmp/"):
-                    writes.add(path_str)
-                elif any(tok in path_str for tok in self.sensitive_prefixes):
-                    outside_reads.add(path_str)
+                norm_path = posixpath.normpath(path_str)
+                if norm_path.startswith("//"):
+                    norm_path = "/" + norm_path.lstrip("/")
+                if is_write and norm_path.startswith("/tmp/"):
+                    writes.add(norm_path)
+                elif any(tok in norm_path for tok in self.sensitive_prefixes):
+                    outside_reads.add(norm_path)
 
         if lost_events > 0:
             incomplete_reasons.append("tetragon_lost_events")
