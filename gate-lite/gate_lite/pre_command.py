@@ -22,6 +22,8 @@ import re
 import shlex
 from typing import Any
 
+from .karmic_effects import EffectSignature
+
 DEFAULT_CREDENTIAL_GLOBS: tuple[str, ...] = (
     ".env",
     ".env.*",
@@ -228,6 +230,28 @@ def validate_policy(policy: Any) -> dict[str, Any]:
         if key != "deny_egress_hosts" or raw_list or key in policy:
             normalized[key] = list(raw_list)
     return normalized
+
+
+def validate_declared_effects(
+    declared_effects: dict[str, Any] | EffectSignature,
+) -> tuple[dict[str, Any], str]:
+    """Validate and normalize declared effects, returning `(signature_dict, sha256)`."""
+    if isinstance(declared_effects, EffectSignature):
+        sig = declared_effects
+        sig.validate()
+    elif isinstance(declared_effects, dict):
+        if "pure" in declared_effects and not isinstance(declared_effects["pure"], bool):
+            raise ValueError("declared_effects 'pure' must be a boolean")
+        if "network" in declared_effects and not isinstance(declared_effects["network"], str):
+            raise ValueError("declared_effects 'network' must be a string")
+        if "concurrency" in declared_effects and not isinstance(
+            declared_effects["concurrency"], str
+        ):
+            raise ValueError("declared_effects 'concurrency' must be a string")
+        sig = EffectSignature.from_dict(declared_effects)
+    else:
+        raise ValueError("declared_effects must be an object or EffectSignature")
+    return sig.to_dict(), sig.sha256()
 
 
 def _extract_host_from_destination(dest: str) -> str:
@@ -515,9 +539,13 @@ def evaluate_pre_command(
     workspace: str | None = None,
     vfs: list[dict[str, Any]] | None = None,
     policy: dict[str, Any] | None = None,
+    declared_effects: dict[str, Any] | EffectSignature | None = None,
 ) -> dict[str, Any]:
     """Evaluate a command plan against VFS capabilities and security policies."""
-    if vfs is None and policy is None:
+    effective_effects = (
+        declared_effects if declared_effects is not None else plan.get("declared_effects")
+    )
+    if vfs is None and policy is None and effective_effects is None:
         return {"allowed": True, "mode": "legacy", "checks": 0}
 
     norm_policy = validate_policy(policy) if policy is not None else validate_policy({})
@@ -535,6 +563,19 @@ def evaluate_pre_command(
     program, tokens, write_targets, raw_scripts = extract_command_tokens(plan)
     prog_base = posixpath.basename(program)
     checks_run = 0
+
+    norm_effects: dict[str, Any] | None = None
+    declared_effect_sha256: str | None = None
+    if effective_effects is not None:
+        checks_run += 1
+        try:
+            norm_effects, declared_effect_sha256 = validate_declared_effects(effective_effects)
+        except (ValueError, TypeError) as exc:
+            _deny(
+                "invalid_declared_effects",
+                "declared_effects",
+                f"pre-command policy rejected invalid declared_effects: {exc}",
+            )
 
     # 1. Explicit program denylist
     checks_run += 1
@@ -713,9 +754,13 @@ def evaluate_pre_command(
                     f"pre-command policy blocked write to read-only VFS capability {mount['cap']!r} ({mount['virt']})",
                 )
 
-    return {
+    result: dict[str, Any] = {
         "allowed": True,
         "mode": mode,
         "checks": checks_run,
         "vfs_caps": [m["cap"] for m in mounts],
     }
+    if norm_effects is not None and declared_effect_sha256 is not None:
+        result["declared_effects"] = norm_effects
+        result["declared_effect_sha256"] = declared_effect_sha256
+    return result
