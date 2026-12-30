@@ -54,6 +54,10 @@ from .read_set import (
     make_trace_tempfile,
     summarize_trace_file,
 )
+from .tetragon_observer import (
+    TetragonEventAdapter,
+    detect_tetragon_capability,
+)
 
 try:
     from continuity_receipt import __version__ as RECEIPT_RUNTIME_VERSION, records
@@ -924,7 +928,7 @@ class SandboxRunner:
             obs_mode = "ptrace-strace" if audit_read_set else "none"
         else:
             obs_mode = str(read_set_observer).strip()
-            if obs_mode not in ("none", "ptrace-strace", "fanotify-fid"):
+            if obs_mode not in ("none", "ptrace-strace", "fanotify-fid", "ebpf-tetragon"):
                 raise ValueError(f"Unsupported read_set_observer: {obs_mode!r}")
             if audit_read_set and obs_mode == "none":
                 raise ValueError("audit_read_set=True conflicts with read_set_observer='none'")
@@ -1027,6 +1031,49 @@ class SandboxRunner:
                     reasons.append("fanotify_new_dir_race")
                 obs_incomplete = bool(reasons)
                 incomplete_reasons = tuple(reasons)
+            elif obs_mode == "ebpf-tetragon":
+                rs_observer = "ebpf-tetragon"
+                tet_events_raw = (os.environ.get("MANDALA_TETRAGON_EVENTS_JSONL") or "").strip()
+                if tet_events_raw and Path(tet_events_raw).is_file():
+                    raw_exec_ids = (os.environ.get("MANDALA_TETRAGON_ALLOWED_EXEC_IDS") or "").strip()
+                    raw_pids = (os.environ.get("MANDALA_TETRAGON_ALLOWED_PIDS") or "").strip()
+                    allowed_exec_ids = (
+                        {x.strip() for x in raw_exec_ids.split(",") if x.strip()}
+                        if raw_exec_ids
+                        else None
+                    )
+                    allowed_pids = (
+                        {int(x.strip()) for x in raw_pids.split(",") if x.strip().isdigit()}
+                        if raw_pids
+                        else (None if allowed_exec_ids is not None else {proc.pid})
+                    )
+                    adapter = TetragonEventAdapter(
+                        host_workspace=plan.get("workspace"),
+                        allowed_pids=allowed_pids,
+                        allowed_exec_ids=allowed_exec_ids,
+                    )
+                    try:
+                        with open(tet_events_raw, encoding="utf-8") as tf:
+                            tet_summary = adapter.parse_lines(tf)
+                        rs_sha256 = tet_summary.read_set_sha256
+                        rs_count = tet_summary.read_set_count
+                        rs_paths = tet_summary.read_paths
+                        ws_writes = tuple(
+                            sorted(set(ws_writes) | set(tet_summary.write_paths))
+                        )
+                        obs_incomplete = tet_summary.observer_incomplete
+                        incomplete_reasons = tet_summary.incomplete_reasons
+                    except OSError:
+                        obs_incomplete = True
+                        incomplete_reasons = ("tetragon_events_unreadable",)
+                else:
+                    tet_cap = detect_tetragon_capability()
+                    obs_incomplete = True
+                    incomplete_reasons = (
+                        (f"tetragon_unavailable:{tet_cap.reason}",)
+                        if not tet_cap.available
+                        else ("tetragon_events_missing",)
+                    )
             tmp_writes: set[str] = set()
             if run_tmpdir is not None:
                 after_tmp_snap = snapshot_workspace(run_tmpdir)
@@ -2541,7 +2588,7 @@ class Orchestrator:
     ) -> dict:
         if read_set_observer is not None:
             obs_req = str(read_set_observer).strip()
-            if obs_req not in ("none", "ptrace-strace", "fanotify-fid"):
+            if obs_req not in ("none", "ptrace-strace", "fanotify-fid", "ebpf-tetragon"):
                 raise ValueError(f"Unsupported read_set_observer: {obs_req!r}")
             if audit_read_set and obs_req == "none":
                 raise ValueError("audit_read_set=True conflicts with read_set_observer='none'")
@@ -2685,6 +2732,48 @@ class Orchestrator:
             else:
                 read_set_observer = "none"
                 auto_observer_incomplete_reasons.append("fanotify_unavailable")
+        elif read_set_observer == "ebpf-tetragon":
+            tet_events_raw = (os.environ.get("MANDALA_TETRAGON_EVENTS_JSONL") or "").strip()
+            if not (tet_events_raw and Path(tet_events_raw).is_file()):
+                tet_cap = detect_tetragon_capability()
+                if not tet_cap.available and strict_mode:
+                    self.gnosis.record_denial(
+                        rule="observer_unavailable",
+                        scope="read_set_observer",
+                        runner=self.runner,
+                        slot_counts=self._slot_counts(),
+                    )
+                    raise PolicyError(
+                        f"ebpf-tetragon observer unavailable under strict_assurance: {tet_cap.reason}",
+                        rule="observer_unavailable",
+                        target="read_set_observer",
+                        trace_step={
+                            "type": "effect_check",
+                            "target": "read_set_observer",
+                            "ok": False,
+                            "property": "EffectObservability",
+                            "detail": f"tetragon_unavailable:{tet_cap.reason}",
+                        },
+                    )
+                if strict_mode:
+                    self.gnosis.record_denial(
+                        rule="observer_unavailable",
+                        scope="read_set_observer",
+                        runner=self.runner,
+                        slot_counts=self._slot_counts(),
+                    )
+                    raise PolicyError(
+                        "ebpf-tetragon observer event stream missing under strict_assurance",
+                        rule="observer_unavailable",
+                        target="read_set_observer",
+                        trace_step={
+                            "type": "effect_check",
+                            "target": "read_set_observer",
+                            "ok": False,
+                            "property": "EffectObservability",
+                            "detail": "tetragon_events_missing",
+                        },
+                    )
         previous_state = slot["state"]
         jti = self._consume_exec_jti(claims, slot_id)
 

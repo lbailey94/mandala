@@ -174,13 +174,23 @@ def select_homeostatic_route(
 
 
 def actuation_armed() -> bool:
-    """Honor global `WM_ACTUATION=0` kill switch (ACTUATION_HYSTERESIS_2026-09-13.md)."""
+    """Honor global `WM_ACTUATION=0` kill switch (ACTUATION_HYSTERESIS_2026-09-13.md).
+
+    Default-ON when unset so legacy hysteresis/fence paths run unless explicitly
+    disarmed with `WM_ACTUATION=0`. For opt-in karma quarantine actuation, use
+    `karma_actuation_armed()` (default-OFF unless explicitly armed).
+    """
     raw = (os.environ.get("WM_ACTUATION") or "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
 
 
 def karma_actuation_armed() -> bool:
-    """True only when `WM_ACTUATION` is explicitly armed (read-only/telemetry-only when unset or 0)."""
+    """True only when `WM_ACTUATION` is explicitly armed (opt-in, default-OFF).
+
+    Intentionally distinct from `actuation_armed()`: automated karma quarantine
+    stays read-only/telemetry-only when `WM_ACTUATION` is unset or `0`, and only
+    engages when explicitly set to `1`/`true`/`yes`/`on`.
+    """
     raw = (os.environ.get("WM_ACTUATION") or "0").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
@@ -236,6 +246,7 @@ def evaluate_homeostat(
     base = Path(lakshmi_dir).expanduser() if lakshmi_dir is not None else DEFAULT_LAKSHMI_DIR
     latest = base / "latest.json"
     armed = actuation_armed()
+    karma_armed = karma_actuation_armed()
     now_ts = time.time() if now is None else float(now)
 
     if not latest.is_file():
@@ -245,6 +256,7 @@ def evaluate_homeostat(
             "stale": True,
             "age_seconds": None,
             "wm_actuation_armed": armed,
+            "wm_karma_actuation_armed": karma_armed,
             "regime": "unknown",
             "harmony_score": None,
             "dims": {},
@@ -268,6 +280,7 @@ def evaluate_homeostat(
             "stale": True,
             "age_seconds": None,
             "wm_actuation_armed": armed,
+            "wm_karma_actuation_armed": karma_armed,
             "regime": "unknown",
             "harmony_score": None,
             "dims": {},
@@ -357,6 +370,7 @@ def evaluate_homeostat(
         "stale": stale,
         "age_seconds": age_s,
         "wm_actuation_armed": armed,
+        "wm_karma_actuation_armed": karma_armed,
         "regime": regime,
         "harmony_score": round(float(harmony), 4) if isinstance(harmony, (int, float)) else None,
         "dims": dims,

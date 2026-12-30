@@ -64,7 +64,17 @@ HUGINN_SOCK_DEFAULT = os.path.join(
 SANGHA_BOARD_DEFAULT = os.path.expanduser(
     os.environ.get("MANDALA_SANGHA_BOARD_DIR", "~/SharedWorkspace/board")
 )
-XP_MCP_DIR_DEFAULT = "/home/lucas/Desktop/front burner/repos/whitemagic-agy-kit/tools/wm-xp-mcp"
+XP_MCP_DIR_DEFAULT = os.path.expanduser(
+    os.environ.get(
+        "WM_XP_MCP_DIR",
+        os.path.join(
+            os.environ.get("WM_REPOS_DIR", "~/Desktop/front burner/repos"),
+            "whitemagic-agy-kit",
+            "tools",
+            "wm-xp-mcp",
+        ),
+    )
+)
 GNOSIS_PORTAL_SCHEMA = "gnosis.portal.v1"
 MANDALA_SHELL_SCHEMA = "mandala.shell.v1"
 KEKKAI_KNOWN_ORGANS = (

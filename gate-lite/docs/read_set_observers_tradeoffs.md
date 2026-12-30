@@ -2,8 +2,8 @@
 
 Host: Linux `7.0.0-56-generic` (`x86_64`), `uid=1000` (`CapEff=0`), `kernel.yama.ptrace_scope=1`, LSMs `lockdown,capability,landlock,yama,apparmor,bpf,ima,evm`, workload: `bwrap-landlock-v1` running `python3` reading `/workspace/public.txt` (`iters=7`).
 
-Evidence JSON: [read_set_observers.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/evidence/bench-2026-12-29-breach-matrix/read_set_observers.json)
-Prototype & Benchmark: [read_set_observers_proto.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/read_set_observers_proto.py), [bench_read_set_observers.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/bench_read_set_observers.py)
+Evidence JSON: [read_set_observers.json](../evidence/bench-2026-12-29-breach-matrix/read_set_observers.json)
+Prototype & Benchmark: [read_set_observers_proto.py](../tools/read_set_observers_proto.py), [bench_read_set_observers.py](../tools/bench_read_set_observers.py)
 
 ## 1. Measured Latency & H3 (`< 10 ms`) Verdict
 
@@ -46,7 +46,7 @@ Why `seccomp-unotify` misses H3 here: cBPF cannot dereference user-space path po
 
 ## 4. Production Wiring & Streamlined Recommendation (Post-`0c4dd54`)
 
-`seccomp-unotify` is **dropped from the active recommendation/roadmap** (its C supervisor [seccomp_unotify_bench.c](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/seccomp_unotify_bench.c), [bench_streamlined_observers.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/bench_streamlined_observers.py), and [streamlined_observers.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/evidence/bench-2026-12-29-breach-matrix/streamlined_observers.json) remain archived as reproducible evidence):
+`seccomp-unotify` is **dropped from the active recommendation/roadmap** (its C supervisor [seccomp_unotify_bench.c](../tools/seccomp_unotify_bench.c), [bench_streamlined_observers.py](../tools/bench_streamlined_observers.py), and [streamlined_observers.json](../evidence/bench-2026-12-29-breach-matrix/streamlined_observers.json) remain archived as reproducible evidence):
 
 - **Why `seccomp-unotify` was dropped**:
   - **1000x `openat()` microbenchmark**: `none=4.97 ms` (`4.97 us/op`) vs `seccomp_c_continue=24.44 ms` (`+19.47 ms`, `~19.47 us/trap` kernel roundtrip floor, `6.74 us/trap` C supervisor).
@@ -63,8 +63,8 @@ Why `seccomp-unotify` misses H3 here: cBPF cannot dereference user-space path po
 
 ## 5. End-to-End v2 Verification & Scale Numbers
 
-Evidence JSON: [streamlined_e2e_v2.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/evidence/bench-2026-12-29-breach-matrix/streamlined_e2e_v2.json)
-Script: [bench_streamlined_e2e_v2.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS-wt-karma-effects/gate-lite/tools/bench_streamlined_e2e_v2.py)
+Evidence JSON: [streamlined_e2e_v2.json](../evidence/bench-2026-12-29-breach-matrix/streamlined_e2e_v2.json)
+Script: [bench_streamlined_e2e_v2.py](../tools/bench_streamlined_e2e_v2.py)
 
 ### Interleaved `Orchestrator.exec_` (`bwrap-landlock-v1`, warmup=1, rounds=11, relative `open('public.txt').read()`)
 
@@ -100,8 +100,10 @@ Tree-walk marking and pre/post workspace snapshotting dominate overhead on large
 
 ## 6. Repo-Scale Optimization & v3 Benchmark (1,501 Files / 133 Dirs)
 
-Evidence JSON: [scaling_e2e_v3.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/evidence/bench-2026-12-29-breach-matrix/scaling_e2e_v3.json)
-Script: [bench_scaling_e2e_v3.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/tools/bench_scaling_e2e_v3.py)
+Evidence JSON: [scaling_e2e_v3.json](../evidence/bench-2026-12-29-breach-matrix/scaling_e2e_v3.json)
+Script: [bench_scaling_e2e_v3.py](../tools/bench_scaling_e2e_v3.py)
+
+*Host note:* `scaling_e2e_v3.json` ran with `kernel.yama.ptrace_scope=1` on `Linux 7.0.0-56-generic` (`CapEff=0`). `fanotify-fid` does not use `ptrace` and remains compatible with `ptrace_scope=2`.
 
 ### Optimizations Implemented (Fail-Closed)
 1. **`os.scandir` iterative traversal** in `FanotifyObserver._mark_tree()` and `snapshot_workspace()`:
@@ -128,8 +130,8 @@ Script: [bench_scaling_e2e_v3.py](file:///home/lucas/Desktop/front%20burner/repo
 
 ## 7. Wave C Scale Optimization (`100 / 500 / 1000` Files)
 
-Evidence JSON: [scale_opt_100_500_1000.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/evidence/bench-2026-12-30-wave-c/scale_opt_100_500_1000.json)
-Script: [bench_wave_c_scale.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/tools/bench_wave_c_scale.py)
+Evidence JSON: [scale_opt_100_500_1000.json](../evidence/bench-2026-12-30-wave-c/scale_opt_100_500_1000.json)
+Script: [bench_wave_c_scale.py](../tools/bench_wave_c_scale.py)
 
 Changes in `gate_lite/fanotify_observer.py` & `gate_lite/orchestrator.py`:
 - Extended `os.scandir` snapshots to `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` metadata tuples (detects remounts via `st_dev` and `utime`-forged tampering via kernel-managed `st_ctime_ns`).
@@ -139,8 +141,8 @@ Changes in `gate_lite/fanotify_observer.py` & `gate_lite/orchestrator.py`:
 
 | Scale (`files/dirs`) | `snapshot_workspace` (p50) | `verified` warm vs cold SHA-256 | `FanotifyObserver` cold -> cached RO | E2E Overhead (cold) | E2E Overhead (cached RO) | H3 (`<10 ms`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `101f / 51d` | `1.63 ms` (was `8.68 ms`) | `1.95 ms` vs `10.52 ms` | `2.51 ms` -> `0.58 ms` (was `7.16 ms`) | `+15.49 ms` (was `+36.06 ms`) | **`+6.31 ms`** | **PASS** (cached RO) |
+| `101f / 51d` | `1.63 ms` (was `8.68 ms`) | `1.95 ms` vs `10.52 ms` | `2.51 ms` -> `0.58 ms` (was `7.16 ms`) | `+15.49 ms` (was `+36.06 ms`, **FAIL** cold) | **`+6.31 ms`** | **PASS** (cached RO only) |
 | `501f / 251d` | `7.63 ms` | `8.69 ms` vs `39.20 ms` | `11.50 ms` -> `2.47 ms` | `+59.24 ms` | `+23.86 ms` | FAIL (>10 ms) |
 | `1001f / 501d` | `20.19 ms` | `20.65 ms` vs `130.19 ms` | `30.04 ms` -> `6.52 ms` | `+103.51 ms` | `+33.77 ms` | FAIL (>10 ms) |
 
-Cache hit rate was `7/7` (`invalidations=0`) at every scale tier. At `>=500` files, pre/post workspace tree scanning (`2x snapshot_workspace`) plus cold `fanotify_mark`/`name_to_handle_at` dominate; for privileged VPS deployments at that scale, use the `ebpf-tetragon` contract (`docs/ebpf_tetragon_observer_contract.md`).
+Cache hit rate was `7/7` (`invalidations=0`) at every scale tier. **H3 (`<10 ms`) clears only on `101f / 51d` cached RO (`+6.31 ms`); cold runs (`+15.49 ms` at `101f`) and `>=500f` trees (`+23.86 ms` to `+33.77 ms` cached RO) exceed 10 ms.** At `>=500` files, pre/post workspace tree scanning (`2x snapshot_workspace`) plus cold `fanotify_mark`/`name_to_handle_at` dominate; for privileged VPS deployments at that scale, use the `ebpf-tetragon` contract ([ebpf_tetragon_observer_contract.md](ebpf_tetragon_observer_contract.md)).
