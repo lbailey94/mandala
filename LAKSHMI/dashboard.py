@@ -21,6 +21,8 @@ Serves a static page and a tiny JSON API on 127.0.0.1 (default :3109):
                       installed Kekkai organ status (explicit feed_ok/stale)
     GET /api/shell    unified Mandala Shell state (`mandala.shell.v1`) with
                       4 local+cloud planes and 6 consent/rollback radial wedges
+    GET /api/loom     strictly read-only mirror of wm-xp-mcp `read_open_loops`
+                      (`wm-open-loops/1.0`, optional ?include_all & ?include_stars)
     GET /api/healthz  this server + WM link state
 
 No dependencies and no writes: the sampler owns the mirror files, WM owns the
@@ -30,6 +32,8 @@ galaxy. If WM is down the page keeps working from the mirror (fail-soft).
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import inspect
 import json
 import math
 import os
@@ -38,6 +42,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from wm_mcp import call_tool
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +64,7 @@ HUGINN_SOCK_DEFAULT = os.path.join(
 SANGHA_BOARD_DEFAULT = os.path.expanduser(
     os.environ.get("MANDALA_SANGHA_BOARD_DIR", "~/SharedWorkspace/board")
 )
+XP_MCP_DIR_DEFAULT = "/home/lucas/Desktop/front burner/repos/whitemagic-agy-kit/tools/wm-xp-mcp"
 GNOSIS_PORTAL_SCHEMA = "gnosis.portal.v1"
 MANDALA_SHELL_SCHEMA = "mandala.shell.v1"
 KEKKAI_KNOWN_ORGANS = (
@@ -1054,6 +1060,88 @@ def xp_key_spheres_snapshot(state_dir: str) -> dict:
         con.close()
 
 
+def _loom_unavailable(reason: str) -> dict:
+    return {
+        "schema": "wm-open-loops/1.0",
+        "available": False,
+        "read_only": True,
+        "mirror": "lakshmi",
+        "items": [],
+        "aci": {"status": "uninit"},
+        "error": str(reason)[:240],
+    }
+
+
+def _parse_bool_query(query: dict[str, list[str]], name: str) -> bool:
+    if name not in query or not query[name]:
+        return False
+    raw = query[name][0].strip().lower()
+    return raw in ("1", "true")
+
+
+def _load_loom_reader(engine_path: str) -> Callable[..., dict]:
+    spec = importlib.util.spec_from_file_location("_lakshmi_wm_xp_engine", engine_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load spec from {engine_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    reader = getattr(module, "read_open_loops", None)
+    if not callable(reader):
+        raise AttributeError("read_open_loops not found in engine.py")
+    return reader
+
+
+def _call_loom_reader(
+    reader: Callable[..., dict],
+    include_all: bool = False,
+    include_stars: bool = False,
+) -> dict:
+    try:
+        sig = inspect.signature(reader)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, object] = {}
+        if accepts_var_kw or "include_all" in params:
+            kwargs["include_all"] = bool(include_all)
+        if accepts_var_kw or "include_stars" in params:
+            kwargs["include_stars"] = bool(include_stars)
+        snap = reader(**kwargs)
+    except Exception as exc:  # noqa: BLE001 — fail-soft read-only mirror
+        return _loom_unavailable(f"{type(exc).__name__}: {exc}")
+    if not isinstance(snap, dict):
+        return _loom_unavailable("read_open_loops returned non-dict")
+    out = dict(snap)
+    out["read_only"] = True
+    out["mirror"] = "lakshmi"
+    return out
+
+
+def loom_mirror_snapshot(
+    include_all: bool = False,
+    include_stars: bool = False,
+    xp_mcp_dir: str | None = None,
+) -> dict:
+    """Strictly read-only mirror of wm-xp-mcp read_open_loops().
+
+    Loads engine.py via importlib.util.spec_from_file_location without mutating
+    sys.path or polluting sys.modules['engine']. Degrades gracefully on any error.
+    """
+    if xp_mcp_dir is not None:
+        target_dir = xp_mcp_dir
+    else:
+        target_dir = os.environ.get("WM_XP_MCP_DIR") or XP_MCP_DIR_DEFAULT
+    if not target_dir:
+        return _loom_unavailable("WM_XP_MCP_DIR is empty")
+    engine_path = os.path.join(os.path.expanduser(target_dir), "engine.py")
+    if not os.path.isfile(engine_path):
+        return _loom_unavailable(f"engine.py not found in {target_dir}")
+    try:
+        reader = _load_loom_reader(engine_path)
+    except Exception as exc:  # noqa: BLE001 — fail-soft read-only mirror
+        return _loom_unavailable(f"{type(exc).__name__}: {exc}")
+    return _call_loom_reader(reader, include_all=include_all, include_stars=include_stars)
+
+
 def build_api(
     state_dir: str,
     wm: str,
@@ -1065,6 +1153,8 @@ def build_api(
     models_dir: str | None = None,
     huginn_sock: str | None = None,
     board_dir: str | None = None,
+    loom_reader: Callable[..., dict] | None = None,
+    xp_mcp_dir: str | None = None,
 ) -> dict:
     class Handler(BaseHTTPRequestHandler):
         server_version = "lakshmi-dashboard/0.1"
@@ -1234,6 +1324,26 @@ def build_api(
                 return
             if parsed.path == "/api/key-spheres":
                 self._json(xp_key_spheres_snapshot(state_dir))
+                return
+            if parsed.path == "/api/loom":
+                include_all = _parse_bool_query(query, "include_all")
+                include_stars = _parse_bool_query(query, "include_stars")
+                if loom_reader is not None:
+                    self._json(
+                        _call_loom_reader(
+                            loom_reader,
+                            include_all=include_all,
+                            include_stars=include_stars,
+                        )
+                    )
+                else:
+                    self._json(
+                        loom_mirror_snapshot(
+                            include_all=include_all,
+                            include_stars=include_stars,
+                            xp_mcp_dir=xp_mcp_dir,
+                        )
+                    )
                 return
             if parsed.path == "/api/healthz":
                 self._json({"server": "ok", "wm": wm_alive(wm)})

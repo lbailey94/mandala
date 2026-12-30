@@ -577,5 +577,152 @@ class TestGnosisPortal(unittest.TestCase):
                 server.server_close()
 
 
+class TestLoomMirror(unittest.TestCase):
+    S1_XP_MCP_DIR = "/home/lucas/Desktop/front burner/repos/whitemagic-agy-kit-wt-c082-loom/tools/wm-xp-mcp"
+
+    def _serve(self, tmp, **build_kwargs):
+        import threading
+
+        handler_cls = dashboard.build_api(
+            tmp, "http://127.0.0.1:9", "http://127.0.0.1:9", "telemetry", 0.2, **build_kwargs
+        )
+        server = dashboard.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, server.server_address[1]
+
+    def test_get_api_loom_against_s1_engine_and_no_sys_pollution(self):
+        import sys
+        import urllib.request
+
+        if not os.path.isfile(os.path.join(self.S1_XP_MCP_DIR, "engine.py")):
+            self.skipTest("S1 engine.py worktree not present")
+
+        path_before = list(sys.path)
+        had_engine = "engine" in sys.modules
+        orig_actuation = os.environ.get("WM_ACTUATION")
+        with tempfile.TemporaryDirectory() as tmp:
+            server, port = self._serve(tmp, xp_mcp_dir=self.S1_XP_MCP_DIR)
+            try:
+                base = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/loom", timeout=5).read().decode()
+                )
+                self.assertEqual(base["schema"], "wm-open-loops/1.0")
+                self.assertTrue(base["available"])
+                self.assertTrue(base["read_only"])
+                self.assertEqual(base["mirror"], "lakshmi")
+                self.assertIsInstance(base["aci"], dict)
+                self.assertIsInstance(base["items"], list)
+
+                full = json.loads(
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/api/loom?include_all=1&include_stars=true",
+                        timeout=5,
+                    ).read().decode()
+                )
+                self.assertTrue(full["available"])
+                self.assertTrue(full["read_only"])
+                self.assertTrue(full["include_all"])
+                self.assertTrue(full["include_stars"])
+                stars = full.get("stars")
+                self.assertIsInstance(stars, list)
+                for row in stars:
+                    self.assertEqual(len(row), 4)
+                    for val in row:
+                        self.assertIsInstance(val, (int, float))
+                        self.assertNotIsInstance(val, bool)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        self.assertEqual(sys.path, path_before)
+        self.assertEqual("engine" in sys.modules, had_engine)
+        self.assertEqual(os.environ.get("WM_ACTUATION"), orig_actuation)
+
+    def test_missing_wm_xp_mcp_dir_degrades_to_200_uninit(self):
+        import urllib.request
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = os.path.join(tmp, "does-not-exist")
+            with mock.patch.dict(os.environ, {"WM_XP_MCP_DIR": missing_dir}, clear=False):
+                server, port = self._serve(tmp)
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/loom", timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        payload = json.loads(resp.read().decode())
+                    self.assertEqual(payload["schema"], "wm-open-loops/1.0")
+                    self.assertFalse(payload["available"])
+                    self.assertTrue(payload["read_only"])
+                    self.assertEqual(payload["mirror"], "lakshmi")
+                    self.assertEqual(payload["items"], [])
+                    self.assertEqual(payload["aci"], {"status": "uninit"})
+                    self.assertTrue(payload["error"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+    def test_loom_reader_signature_compat_and_error_handling(self):
+        import urllib.request
+
+        def legacy_reader():
+            return {"schema": "wm-open-loops/1.0", "available": True, "items": [{"id": "l1"}], "aci": {"status": "uninit"}}
+
+        def broken_reader(include_all=False, include_stars=False):
+            raise RuntimeError("boom")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server, port = self._serve(tmp, loom_reader=legacy_reader)
+            try:
+                payload = json.loads(
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/api/loom?include_all=1&include_stars=1", timeout=3
+                    ).read().decode()
+                )
+                self.assertTrue(payload["available"])
+                self.assertTrue(payload["read_only"])
+                self.assertEqual(payload["mirror"], "lakshmi")
+                self.assertEqual(len(payload["items"]), 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            server, port = self._serve(tmp, loom_reader=broken_reader)
+            try:
+                payload = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/loom", timeout=3).read().decode()
+                )
+                self.assertFalse(payload["available"])
+                self.assertTrue(payload["read_only"])
+                self.assertEqual(payload["aci"], {"status": "uninit"})
+                self.assertIn("boom", payload["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_write_methods_rejected_with_501(self):
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            handler_cls = dashboard.build_api(tmp, "http://127.0.0.1:9", "http://127.0.0.1:9", "telemetry", 0.2)
+            for method in ("do_POST", "do_PUT", "do_DELETE", "do_PATCH"):
+                self.assertFalse(hasattr(handler_cls, method), f"unexpected write handler {method}")
+            server, port = self._serve(tmp)
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/loom",
+                    data=b"{}",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(ctx.exception.code, 501)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
