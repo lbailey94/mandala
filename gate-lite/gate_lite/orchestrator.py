@@ -1639,6 +1639,53 @@ class SliceRunner(SandboxRunner):
 
 
 def build_runner(runner_path: str | None, slice_mode: bool = False, sandbox_class: str | None = None):
+    profile_names = (
+        "WM_GATELITE_PROFILE", "WM_GATELITE_RUNNER_PROFILE",
+        "GATE_LITE_RUNNER_PROFILE", "WM_MESH_PROFILE",
+    )
+    reviewed_profiles = (
+        PROFILE_ID, "bwrap-v1",
+        PROFILE_ID_EGRESS, "bwrap-egress-v1",
+        PROFILE_ID_LANDLOCK, "landlock-wm-v1",
+        PROFILE_ID_LANDLOCK_DIRECT, "landlock-wm-direct-v1",
+        PROFILE_ID_BWRAP_LANDLOCK, "bwrap-landlock-v1",
+        PROFILE_ID_FC, "firecracker-snap-v1",
+    )
+    mesh_request = next((
+        (name, os.environ[name]) for name in ("WM_MESH_PORT", "WM_MESH_ALLOW_REMOTE")
+        if os.environ.get(name)
+    ), None)
+    for name in profile_names:
+        requested_profile = os.environ.get(name)
+        if requested_profile and requested_profile not in reviewed_profiles:
+            raise RunnerProfileError(
+                "requested runner profile has no executable reviewed adapter",
+                expected=[
+                    PROFILE_ID,
+                    PROFILE_ID_EGRESS,
+                    PROFILE_ID_LANDLOCK,
+                    PROFILE_ID_LANDLOCK_DIRECT,
+                    PROFILE_ID_BWRAP_LANDLOCK,
+                    PROFILE_ID_FC,
+                ],
+                found=requested_profile,
+                action="select a reviewed runner profile or omit the profile request",
+            )
+    if mesh_request:
+        name, value = mesh_request
+        raise RunnerProfileError(
+            "requested mesh settings have no executable reviewed adapter",
+            expected=[
+                PROFILE_ID,
+                PROFILE_ID_EGRESS,
+                PROFILE_ID_LANDLOCK,
+                PROFILE_ID_LANDLOCK_DIRECT,
+                PROFILE_ID_BWRAP_LANDLOCK,
+                PROFILE_ID_FC,
+            ],
+            found=f"{name}={value}",
+            action="remove mesh settings until a reviewed mesh adapter is available",
+        )
     if not runner_path:
         return None
     runner_name = Path(runner_path).name
@@ -1700,8 +1747,9 @@ class Orchestrator:
                 "dependency_runtime_mismatch",
                 f"imported continuity-receipt version {RECEIPT_RUNTIME_VERSION} "
                 f"does not match installed distribution {receipt_version}",
-                expected=receipt_version, found=RECEIPT_RUNTIME_VERSION,
-                action="remove shadowed receipt modules and install continuity-receipt==0.5.0",
+                expected=f"continuity-receipt=={RECEIPT_PACKAGE_VERSION}",
+                found=RECEIPT_RUNTIME_VERSION,
+                action="remove shadowed receipt modules and reinstall continuity-receipt==0.5.0",
             )
         if RECEIPT_SPEC not in records.SUPPORTED_SPECS:
             raise PreflightError(
