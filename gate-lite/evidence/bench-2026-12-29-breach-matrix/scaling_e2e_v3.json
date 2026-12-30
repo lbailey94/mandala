@@ -1,0 +1,243 @@
+{
+  "schema": "mandala.scaling_e2e_v3.v1",
+  "ok": true,
+  "host": {
+    "kernel": "7.0.0-56-generic",
+    "arch": "x86_64",
+    "uid": 1000,
+    "cap_eff": "0000000000000000",
+    "yama_ptrace_scope": 1
+  },
+  "baseline_before_optimizations": {
+    "scale_101f_51d_v2": {
+      "fanotify_init_walk_mark_p50_ms": 7.16,
+      "snapshot_workspace_p50_ms": 8.68,
+      "exec_none_p50_ms": 62.89,
+      "exec_auto_fanotify_p50_ms": 98.95,
+      "exec_overhead_p50_ms": 36.06,
+      "exec_overhead_ratio": 1.57
+    },
+    "scale_1501f_133d_pre_opt": {
+      "fanotify_init_walk_mark_p50_ms": 19.31,
+      "snapshot_workspace_p50_ms": 110.64,
+      "exec_none_p50_ms": 73.75,
+      "exec_auto_fanotify_p50_ms": 388.96,
+      "exec_overhead_p50_ms": 315.22,
+      "exec_overhead_ratio": 5.27
+    }
+  },
+  "scale_101f_51d": {
+    "total_files": 101,
+    "marked_dirs": 51,
+    "fanotify_init_walk_mark": {
+      "iters": 11,
+      "p50_ms": 2.64,
+      "p95_ms": 3.94,
+      "min_ms": 2.5,
+      "max_ms": 4.87,
+      "mean_ms": 2.9,
+      "samples_ms": [
+        2.9,
+        2.63,
+        2.63,
+        4.87,
+        2.73,
+        2.5,
+        3.01,
+        2.64,
+        2.61,
+        2.8,
+        2.54
+      ]
+    },
+    "fanotify_reset_for_next_run": {
+      "iters": 11,
+      "p50_ms": 0.0027,
+      "p95_ms": 0.18,
+      "min_ms": 0.0026,
+      "max_ms": 0.3628,
+      "mean_ms": 0.0359,
+      "samples_ms": [
+        0.3628,
+        0.007,
+        0.0039,
+        0.0029,
+        0.0029,
+        0.0027,
+        0.0026,
+        0.0026,
+        0.0026,
+        0.0027,
+        0.0027
+      ]
+    },
+    "snapshot_workspace": {
+      "iters": 11,
+      "p50_ms": 1.27,
+      "p95_ms": 1.49,
+      "min_ms": 1.21,
+      "max_ms": 1.5,
+      "mean_ms": 1.33,
+      "samples_ms": [
+        1.48,
+        1.27,
+        1.41,
+        1.5,
+        1.31,
+        1.26,
+        1.21,
+        1.23,
+        1.26,
+        1.4,
+        1.26
+      ]
+    },
+    "orchestrator_exec_interleaved": {
+      "iters": 7,
+      "none": {
+        "p50_ms": 76.65,
+        "p95_ms": 141.03,
+        "min_ms": 57.8,
+        "max_ms": 154.29,
+        "mean_ms": 87.15,
+        "samples_ms": [
+          154.29,
+          76.07,
+          76.65,
+          110.09,
+          77.27,
+          57.8,
+          57.85
+        ]
+      },
+      "auto_fanotify_effects": {
+        "p50_ms": 70.53,
+        "p95_ms": 96.49,
+        "min_ms": 60.36,
+        "max_ms": 103.62,
+        "mean_ms": 74.0,
+        "overhead_p50_ms": -6.12,
+        "overhead_ratio": 0.92,
+        "read_set_observer": "fanotify-fid",
+        "read_set_count": 1,
+        "verdict": "MATCH",
+        "samples_ms": [
+          63.11,
+          66.18,
+          79.87,
+          103.62,
+          74.33,
+          70.53,
+          60.36
+        ]
+      }
+    }
+  },
+  "scale_1501f_133d": {
+    "total_files": 1501,
+    "marked_dirs": 133,
+    "fanotify_init_walk_mark": {
+      "iters": 11,
+      "p50_ms": 8.13,
+      "p95_ms": 9.64,
+      "min_ms": 6.97,
+      "max_ms": 9.85,
+      "mean_ms": 8.15,
+      "samples_ms": [
+        6.98,
+        9.43,
+        9.85,
+        8.61,
+        8.29,
+        9.23,
+        7.72,
+        7.15,
+        7.32,
+        8.13,
+        6.97
+      ]
+    },
+    "fanotify_reset_for_next_run": {
+      "iters": 11,
+      "p50_ms": 0.0026,
+      "p95_ms": 0.23,
+      "min_ms": 0.0025,
+      "max_ms": 0.458,
+      "mean_ms": 0.0442,
+      "samples_ms": [
+        0.458,
+        0.0048,
+        0.0031,
+        0.0026,
+        0.0026,
+        0.0026,
+        0.0026,
+        0.0025,
+        0.0025,
+        0.0026,
+        0.0026
+      ]
+    },
+    "snapshot_workspace": {
+      "iters": 11,
+      "p50_ms": 10.64,
+      "p95_ms": 11.12,
+      "min_ms": 9.8,
+      "max_ms": 11.17,
+      "mean_ms": 10.49,
+      "samples_ms": [
+        9.8,
+        10.37,
+        10.96,
+        11.17,
+        10.64,
+        10.69,
+        11.07,
+        10.12,
+        9.93,
+        10.76,
+        9.9
+      ]
+    },
+    "orchestrator_exec_interleaved": {
+      "iters": 7,
+      "none": {
+        "p50_ms": 52.09,
+        "p95_ms": 58.63,
+        "min_ms": 50.54,
+        "max_ms": 58.92,
+        "mean_ms": 54.17,
+        "samples_ms": [
+          51.44,
+          56.98,
+          58.92,
+          57.96,
+          52.09,
+          50.54,
+          51.26
+        ]
+      },
+      "auto_fanotify_effects": {
+        "p50_ms": 78.92,
+        "p95_ms": 91.51,
+        "min_ms": 71.3,
+        "max_ms": 92.09,
+        "mean_ms": 80.92,
+        "overhead_p50_ms": 26.83,
+        "overhead_ratio": 1.52,
+        "read_set_observer": "fanotify-fid",
+        "read_set_count": 1,
+        "verdict": "MATCH",
+        "samples_ms": [
+          73.21,
+          90.14,
+          82.55,
+          92.09,
+          78.2,
+          78.92,
+          71.3
+        ]
+      }
+    }
+  }
+}

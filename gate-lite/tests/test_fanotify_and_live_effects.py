@@ -684,6 +684,110 @@ class TestFanotifyAndLiveEffects(unittest.TestCase):
                 direct_leak.unlink(missing_ok=True)
                 orch.registry.close()
 
+    def test_snapshot_workspace_scandir_symlink_safety_and_scale(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mandala-snap-sym-") as td:
+            root = Path(td)
+            ws = root / "ws"
+            ws.mkdir()
+            (ws / "a.txt").write_text("a\n", encoding="utf-8")
+            (ws / "sub").mkdir()
+            (ws / "sub" / "b.txt").write_text("b\n", encoding="utf-8")
+
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_text("nope\n", encoding="utf-8")
+            # Symlink to directory must not be traversed (no infinite loop / outside escape).
+            (ws / "sub" / "loop_dir").symlink_to(ws)
+            (ws / "ext_dir").symlink_to(outside)
+
+            snap = snapshot_workspace(ws)
+            self.assertIn("a.txt", snap)
+            self.assertIn("sub/b.txt", snap)
+            self.assertIn("sub/loop_dir", snap)
+            self.assertIn("ext_dir", snap)
+            self.assertNotIn("ext_dir/secret.txt", snap)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux fanotify only")
+    def test_fanotify_reset_for_next_run_isolation_and_overflow_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mandala-fan-reset-") as td:
+            ws = Path(td)
+            if not fanotify_available(ws):
+                self.skipTest("fanotify FAN_REPORT_DFID_NAME unavailable unprivileged")
+            (ws / "r1.txt").write_text("one\n", encoding="utf-8")
+            (ws / "r2.txt").write_text("two\n", encoding="utf-8")
+
+            with FanotifyObserver(ws, walk_subdirs=True) as obs:
+                _ = (ws / "r1.txt").read_text(encoding="utf-8")
+                (ws / "w1.txt").write_text("write1\n", encoding="utf-8")
+                time.sleep(0.01)
+                s1 = obs.summarize()
+                self.assertIn("r1.txt", s1["read_paths"])
+                self.assertIn("w1.txt", s1["write_paths"])
+
+                # Inter-run activity must be drained and NOT leak into run 2.
+                (ws / "inter_run.txt").write_text("between\n", encoding="utf-8")
+                time.sleep(0.01)
+                self.assertTrue(obs.reset_for_next_run())
+
+                _ = (ws / "r2.txt").read_text(encoding="utf-8")
+                time.sleep(0.01)
+                s2 = obs.summarize()
+                self.assertIn("r2.txt", s2["read_paths"])
+                self.assertNotIn("r1.txt", s2["read_paths"])
+                self.assertNotIn("w1.txt", s2["write_paths"])
+                self.assertNotIn("inter_run.txt", s2["write_paths"])
+                self.assertEqual(s2["write_paths"], ())
+
+                # Overflow must fail closed (cannot reuse).
+                obs.overflow = True
+                self.assertFalse(obs.reset_for_next_run())
+
+    def test_orchestrator_skips_post_snapshot_only_when_fanotify_complete(self) -> None:
+        class _CleanFanotifyRunner:
+            sandbox_class = "bwrap-landlock"
+
+            def run(self, slot: dict, payload_ref: str, on_spawn=None) -> ExecResult:
+                return ExecResult(
+                    exit_code=0,
+                    stdout_hash="sha256:" + "4" * 64,
+                    read_set_observer="fanotify-fid",
+                    read_paths=("public.txt",),
+                    write_paths=(),
+                    observer_incomplete=False,
+                    incomplete_reasons=(),
+                )
+
+        with tempfile.TemporaryDirectory(prefix="mandala-skip-snap-") as td:
+            orch = Orchestrator(Path(td) / "state", runner=_CleanFanotifyRunner())
+            try:
+                orch.add_tenant("t", [AGENT_DID])
+                effects = {
+                    "reads": ["public.txt"],
+                    "writes": [],
+                    "network": "none",
+                    "pure": True,
+                    "policy_profile": "parser-pure",
+                }
+                p = orch.pass_("t", AGENT_DID, declared_effects=effects)
+                ws = orch.workspaces_dir / p["slot_id"]
+                ws.mkdir(parents=True, exist_ok=True)
+                (ws / "public.txt").write_text("ok\n", encoding="utf-8")
+
+                with mock.patch(
+                    "gate_lite.orchestrator.snapshot_workspace",
+                    wraps=snapshot_workspace,
+                ) as snap_mock:
+                    orch.exec_(
+                        "t",
+                        p["slot_id"],
+                        json.dumps({"program": "/bin/true", "args": []}),
+                        token=p["token"],
+                    )
+                    # Only pre-exec snapshot_workspace should run; post-exec is skipped.
+                    self.assertEqual(snap_mock.call_count, 1)
+            finally:
+                orch.registry.close()
+
 
 if __name__ == "__main__":
     unittest.main()
