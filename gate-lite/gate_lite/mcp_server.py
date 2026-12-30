@@ -61,6 +61,10 @@ TOOLS = [
                     "type": "object",
                     "description": "optional pre-command evaluation policy",
                 },
+                "declared_effects": {
+                    "type": "object",
+                    "description": "optional declared karmic effects signature",
+                },
             },
             "required": ["agent"],
         },
@@ -100,6 +104,19 @@ TOOLS = [
                     "description": "pass token from mandala.pass (required; single use)",
                 },
                 "idempotency_key": {"type": "string"},
+                "declared_effects": {
+                    "type": "object",
+                    "description": "optional declared karmic effects signature",
+                },
+                "read_set_observer": {
+                    "type": "string",
+                    "enum": ["none", "ptrace-strace", "fanotify-fid"],
+                    "description": "optional read-set observer mode",
+                },
+                "strict_assurance": {
+                    "type": "boolean",
+                    "description": "require complete read-set observation when declared_effects are active",
+                },
             },
             "required": ["agent", "slot", "payload_ref", "token"],
         },
@@ -279,6 +296,9 @@ class McpServer:
                 spend_cap = None
                 if args.get("spend_minor"):
                     spend_cap = {"minor": int(args["spend_minor"]), "currency": "USD"}
+                pass_kwargs = {}
+                if args.get("declared_effects") is not None:
+                    pass_kwargs["declared_effects"] = args["declared_effects"]
                 return _result(
                     self.orch.pass_(
                         self.tenant_id,
@@ -290,6 +310,7 @@ class McpServer:
                         idempotency_key=args.get("idempotency_key"),
                         vfs=args.get("vfs"),
                         policy=args.get("policy"),
+                        **pass_kwargs,
                     )
                 )
             if name == "mandala.pass.verify":
@@ -310,6 +331,15 @@ class McpServer:
                     }
                 )
             if name == "mandala.exec":
+                exec_kwargs = {}
+                if args.get("declared_effects") is not None:
+                    exec_kwargs["declared_effects"] = args["declared_effects"]
+                if args.get("read_set_observer") is not None:
+                    exec_kwargs["read_set_observer"] = args["read_set_observer"]
+                if args.get("strict_assurance") is not None:
+                    if not isinstance(args["strict_assurance"], bool):
+                        raise ValueError("strict_assurance must be a boolean")
+                    exec_kwargs["strict_assurance"] = args["strict_assurance"]
                 return _result(
                     self.orch.exec_(
                         self.tenant_id,
@@ -318,6 +348,7 @@ class McpServer:
                         idempotency_key=args.get("idempotency_key"),
                         token=args.get("token"),
                         agent_id=args.get("agent"),
+                        **exec_kwargs,
                     )
                 )
             if name == "mandala.settle":

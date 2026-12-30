@@ -686,6 +686,12 @@ def gnosis_portal_snapshot(
             "counters": raw_gate.get("counters") if isinstance(raw_gate.get("counters"), dict) else {},
             "last_execution": raw_gate.get("last_execution"),
             "recent_denials": raw_gate.get("recent_denials") if isinstance(raw_gate.get("recent_denials"), list) else [],
+            "karmic_effects": raw_gate.get("karmic_effects") if isinstance(raw_gate.get("karmic_effects"), dict) else {
+                "debt_total": "0.0000",
+                "last_effect_check": None,
+                "recent_events": [],
+                "quarantined_keys": {},
+            },
         }
     else:
         gate_block = {
@@ -703,6 +709,12 @@ def gnosis_portal_snapshot(
             "counters": {},
             "last_execution": None,
             "recent_denials": [],
+            "karmic_effects": {
+                "debt_total": "0.0000",
+                "last_effect_check": None,
+                "recent_events": [],
+                "quarantined_keys": {},
+            },
         }
 
     # 3. Kekkai neural+deterministic stats & local Safe-Rust organ inventory

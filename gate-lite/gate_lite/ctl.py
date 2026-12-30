@@ -80,6 +80,15 @@ def resolve_grimoire_runner(root: Path, profile_path: Path | None = None) -> tup
     return None, f"unsupported Grimoire runner_profile: {runner_id!r}"
 
 
+def _parse_json_object_arg(raw: str, flag: str) -> dict:
+    """Parse a CLI JSON object argument (inline JSON or `@path`)."""
+    text = Path(raw[1:]).read_text(encoding="utf-8") if raw.startswith("@") else raw
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{flag} must decode to a JSON object")
+    return parsed
+
+
 def build_orchestrator(args, *, homeostat_route: dict | None = None):
     from gate_lite.orchestrator import Orchestrator, build_runner  # noqa: PLC0415
 
@@ -152,6 +161,11 @@ def main(argv=None) -> int:
     pass_cmd.add_argument("--class", dest="slot_class", default="small")
     pass_cmd.add_argument("--spend-minor", type=int, default=0)
     pass_cmd.add_argument("--idempotency-key", default=None)
+    pass_cmd.add_argument(
+        "--declared-effects",
+        default=None,
+        help="optional JSON object (or @path) declaring karmic effect signature",
+    )
 
     exec_cmd = sub.add_parser("exec")
     exec_cmd.add_argument("--tenant", required=True)
@@ -183,6 +197,22 @@ def main(argv=None) -> int:
         "--audit-read-set",
         action="store_true",
         help="capture deterministic mounted-file read_set_sha256 outside the child trust boundary via strace (0 ms overhead when omitted)",
+    )
+    exec_cmd.add_argument(
+        "--declared-effects",
+        default=None,
+        help="optional JSON object (or @path) declaring karmic effect signature",
+    )
+    exec_cmd.add_argument(
+        "--read-set-observer",
+        default=None,
+        choices=("none", "ptrace-strace", "fanotify-fid"),
+        help="optional read-set observer mode (none, ptrace-strace, fanotify-fid)",
+    )
+    exec_cmd.add_argument(
+        "--strict-assurance",
+        action="store_true",
+        help="require complete read-set observation when declared_effects are active",
     )
     exec_cmd.add_argument(
         "--anchor-scitt-log",
@@ -755,6 +785,11 @@ def main(argv=None) -> int:
             output = orch.add_tenant(args.tenant, args.agent)
         elif args.cmd == "pass":
             spend_cap = {"minor": args.spend_minor, "currency": "USD"} if args.spend_minor else None
+            pass_kwargs = {}
+            if args.declared_effects is not None:
+                pass_kwargs["declared_effects"] = _parse_json_object_arg(
+                    args.declared_effects, "--declared-effects"
+                )
             output = orch.pass_(
                 args.tenant,
                 args.agent,
@@ -762,8 +797,18 @@ def main(argv=None) -> int:
                 slot_class=args.slot_class,
                 spend_cap=spend_cap,
                 idempotency_key=args.idempotency_key,
+                **pass_kwargs,
             )
         elif args.cmd == "exec":
+            exec_kwargs = {}
+            if args.declared_effects is not None:
+                exec_kwargs["declared_effects"] = _parse_json_object_arg(
+                    args.declared_effects, "--declared-effects"
+                )
+            if args.read_set_observer is not None:
+                exec_kwargs["read_set_observer"] = args.read_set_observer
+            if args.strict_assurance:
+                exec_kwargs["strict_assurance"] = True
             output = orch.exec_(
                 args.tenant,
                 args.slot,
@@ -773,6 +818,7 @@ def main(argv=None) -> int:
                 trace_path=args.trace,
                 auto_rollback=args.auto_rollback,
                 audit_read_set=args.audit_read_set,
+                **exec_kwargs,
             )
             if exec_hs is not None:
                 output["homeostat"] = {
