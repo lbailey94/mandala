@@ -112,7 +112,7 @@ Script: [bench_scaling_e2e_v3.py](file:///home/lucas/Desktop/front%20burner/repo
    - Keeps `before_snap` and ALWAYS runs `after_snap` + `diff_workspace_snapshots` on `fanotify_overflow`, `fanotify_new_dir_race`, `observer_incomplete=True`, observer fallback to `"none"`, `ptrace-strace`, or non-fanotify runners.
 3. **Sequential observer reuse evaluation (`FanotifyObserver.reset_for_next_run()`)**:
    - Implemented `FanotifyObserver.reset_for_next_run()` (`0.0026 ms` p50 on 133 dirs): drains any inter-run events, clears `_read_rels`/`_write_rels`/`events_count`/`new_dir_race`, and **fails closed** (`returns False`) if `fd < 0` or `overflow` occurred before or during inter-run draining.
-   - **Why `Orchestrator` keeps per-run `FanotifyObserver` by default**: `Orchestrator` has no `close()` lifecycle method, so caching open `fanotify` fds per slot would retain `RLIMIT_NOFILE` fds and `fs.fanotify.max_user_marks` watches on un-terminated slots, while saving `0 ms` on single-exec slots and only `~8 ms` on multi-exec slots after `os.scandir`. Long-lived worker loops with explicit observer lifecycles can call `reset_for_next_run()` directly.
+   - **Why `Orchestrator` keeps per-run `FanotifyObserver` by default for RW mounts**: `Orchestrator` has no `close()` lifecycle method, so caching open `fanotify` fds per slot would retain `RLIMIT_NOFILE` fds and `fs.fanotify.max_user_marks` watches on un-terminated slots, while saving `0 ms` on single-exec slots and only `~8 ms` on multi-exec slots after `os.scandir`. Long-lived worker loops with explicit observer lifecycles can call `reset_for_next_run()` directly (and Wave C below adds bounded LRU `FanotifyObserverCache(max_entries=16)` strictly for `rw=False` RO mounts).
 
 ### Before vs. After Latency (p50 ms)
 
@@ -125,3 +125,22 @@ Script: [bench_scaling_e2e_v3.py](file:///home/lucas/Desktop/front%20burner/repo
 | **1,501 files / 133 dirs** | `FanotifyObserver.reset_for_next_run()` | — | **0.0026 ms** | Inter-run drain + reset |
 | **1,501 files / 133 dirs** | `snapshot_workspace(ws)` | 110.64 ms | **10.64 ms** | **10.40x faster** |
 | **1,501 files / 133 dirs** | `Orchestrator.exec_` overhead (`auto_fanotify` vs `none`) | +315.22 ms (5.27x) | **+26.83 ms (1.52x)** | **11.75x less overhead** |
+
+## 7. Wave C Scale Optimization (`100 / 500 / 1000` Files)
+
+Evidence JSON: [scale_opt_100_500_1000.json](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/evidence/bench-2026-12-30-wave-c/scale_opt_100_500_1000.json)
+Script: [bench_wave_c_scale.py](file:///home/lucas/Desktop/front%20burner/repos/MANDALA_OS/gate-lite/tools/bench_wave_c_scale.py)
+
+Changes in `gate_lite/fanotify_observer.py` & `gate_lite/orchestrator.py`:
+- Extended `os.scandir` snapshots to `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)` metadata tuples (detects remounts via `st_dev` and `utime`-forged tampering via kernel-managed `st_ctime_ns`).
+- Added `snapshot_workspace_verified()` metadata fast-path before SHA-256 (skips byte hashing when all 5 metadata fields match).
+- Reused a single pre-allocated `ctypes` `file_handle` buffer across `_mark_tree` (eliminating repeated `resolve()` and allocations).
+- Added fail-closed bounded LRU `FanotifyObserverCache(max_entries=16)` for reused RO (`rw=False`) mounts (pre-run idle drain check + per-dir `(st_dev, st_ino, st_mtime_ns, st_ctime_ns)` check; invalidates on any write, dir mutation, or overflow).
+
+| Scale (`files/dirs`) | `snapshot_workspace` (p50) | `verified` warm vs cold SHA-256 | `FanotifyObserver` cold -> cached RO | E2E Overhead (cold) | E2E Overhead (cached RO) | H3 (`<10 ms`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `101f / 51d` | `1.63 ms` (was `8.68 ms`) | `1.95 ms` vs `10.52 ms` | `2.51 ms` -> `0.58 ms` (was `7.16 ms`) | `+15.49 ms` (was `+36.06 ms`) | **`+6.31 ms`** | **PASS** (cached RO) |
+| `501f / 251d` | `7.63 ms` | `8.69 ms` vs `39.20 ms` | `11.50 ms` -> `2.47 ms` | `+59.24 ms` | `+23.86 ms` | FAIL (>10 ms) |
+| `1001f / 501d` | `20.19 ms` | `20.65 ms` vs `130.19 ms` | `30.04 ms` -> `6.52 ms` | `+103.51 ms` | `+33.77 ms` | FAIL (>10 ms) |
+
+Cache hit rate was `7/7` (`invalidations=0`) at every scale tier. At `>=500` files, pre/post workspace tree scanning (`2x snapshot_workspace`) plus cold `fanotify_mark`/`name_to_handle_at` dominate; for privileged VPS deployments at that scale, use the `ebpf-tetragon` contract (`docs/ebpf_tetragon_observer_contract.md`).
