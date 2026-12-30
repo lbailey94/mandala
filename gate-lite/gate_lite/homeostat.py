@@ -179,6 +179,54 @@ def actuation_armed() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def karma_actuation_armed() -> bool:
+    """True only when `WM_ACTUATION` is explicitly armed (read-only/telemetry-only when unset or 0)."""
+    raw = (os.environ.get("WM_ACTUATION") or "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def read_gate_karmic_telemetry(gate_telemetry_path: str | Path | None = None) -> dict[str, Any]:
+    """Read-only consumer of gate-lite karmic circuit-breaker & debt telemetry."""
+    env_path = (os.environ.get("MANDALA_GNOSIS_GATE_PATH") or "").strip()
+    target = (
+        Path(gate_telemetry_path).expanduser()
+        if gate_telemetry_path is not None
+        else Path(env_path or str(Path.home() / ".local" / "share" / "mandala" / "gate_lite_telemetry.json")).expanduser()
+    )
+    empty = {
+        "ok": False,
+        "path": str(target),
+        "effect_cb_open": 0,
+        "effect_debt_nonzero": 0,
+        "karma_quarantine_trips": 0,
+        "debt_total": "0.0000",
+        "last_effect_check": None,
+        "recent_events": [],
+        "quarantined_keys": {},
+    }
+    if not target.is_file():
+        return empty
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+    counters = raw.get("counters") if isinstance(raw.get("counters"), dict) else {}
+    karmic = raw.get("karmic_effects") if isinstance(raw.get("karmic_effects"), dict) else {}
+    return {
+        "ok": True,
+        "path": str(target),
+        "effect_cb_open": int(counters.get("effect_cb_open") or 0),
+        "effect_debt_nonzero": int(counters.get("effect_debt_nonzero") or 0),
+        "karma_quarantine_trips": int(counters.get("karma_quarantine_trips") or 0),
+        "debt_total": str(karmic.get("debt_total") or "0.0000"),
+        "last_effect_check": karmic.get("last_effect_check"),
+        "recent_events": list(karmic.get("recent_events") or []),
+        "quarantined_keys": dict(karmic.get("quarantined_keys") or {}),
+    }
+
+
 def evaluate_homeostat(
     lakshmi_dir: str | Path | None = None,
     *,
