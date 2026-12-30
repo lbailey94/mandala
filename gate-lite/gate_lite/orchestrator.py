@@ -12,6 +12,7 @@ import signal as signal_mod
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -20,6 +21,11 @@ from pathlib import Path
 
 from . import trace_guard
 from .errors import PreflightError
+from .fanotify_observer import (
+    FanotifyObserver,
+    diff_workspace_snapshots,
+    snapshot_workspace,
+)
 from .gnosis import GnosisTelemetry
 from .karmic_effects import (
     EffectSignature,
@@ -230,6 +236,8 @@ class ExecResult:
     read_paths: tuple[str, ...] = ()
     write_paths: tuple[str, ...] = ()
     concurrent_overlap: bool = False
+    observer_incomplete: bool = False
+    incomplete_reasons: tuple[str, ...] = ()
 
 
 def parse_payload(payload_ref: str) -> dict:
@@ -843,7 +851,9 @@ class SandboxRunner:
                 read_set_observer: str = "none",
                 read_paths: tuple[str, ...] = (),
                 write_paths: tuple[str, ...] = (),
-                concurrent_overlap: bool = False) -> ExecResult:
+                concurrent_overlap: bool = False,
+                observer_incomplete: bool = False,
+                incomplete_reasons: tuple[str, ...] = ()) -> ExecResult:
         return ExecResult(
             exit_code=exit_code,
             stdout_hash=sha256_prefixed(stdout),
@@ -857,6 +867,8 @@ class SandboxRunner:
             read_paths=read_paths,
             write_paths=write_paths,
             concurrent_overlap=concurrent_overlap,
+            observer_incomplete=observer_incomplete,
+            incomplete_reasons=incomplete_reasons,
         )
 
     def _egress_log_env(self, plan: dict) -> tuple[dict | None, Path | None]:
@@ -888,21 +900,37 @@ class SandboxRunner:
         on_spawn=None,
         *,
         audit_read_set: bool = False,
+        read_set_observer: str | None = None,
     ) -> ExecResult:
         self._require_profile()
+        if read_set_observer is None:
+            obs_mode = "ptrace-strace" if audit_read_set else "none"
+        else:
+            obs_mode = str(read_set_observer).strip()
+            if obs_mode not in ("none", "ptrace-strace", "fanotify-fid"):
+                raise ValueError(f"Unsupported read_set_observer: {obs_mode!r}")
+            if audit_read_set and obs_mode == "none":
+                raise ValueError("audit_read_set=True conflicts with read_set_observer='none'")
+
         plan = parse_payload(payload_ref)
         if slot.get("workspace"):
             plan["workspace"] = slot["workspace"]
         env, log_dir = self._egress_log_env(plan)
         trace_path: Path | None = None
         argv_override: list[str] | None = None
-        if audit_read_set:
+        fan_obs: FanotifyObserver | None = None
+        if obs_mode == "ptrace-strace":
             trace_path = make_trace_tempfile()
             try:
                 argv_override = build_strace_argv(self._argv(plan), trace_path)
             except Exception:
                 trace_path.unlink(missing_ok=True)
                 raise
+        elif obs_mode == "fanotify-fid":
+            ws_dir = plan.get("workspace")
+            if not ws_dir:
+                raise ValueError("fanotify-fid observer requires a slot workspace")
+            fan_obs = FanotifyObserver(Path(ws_dir), walk_subdirs=True)
         try:
             if argv_override is not None:
                 proc = self._popen(slot, plan, env=env, argv_override=argv_override)
@@ -928,6 +956,9 @@ class SandboxRunner:
             rs_count: int | None = None
             rs_observer = "none"
             rs_paths: tuple[str, ...] = ()
+            ws_writes: tuple[str, ...] = ()
+            obs_incomplete = False
+            incomplete_reasons: tuple[str, ...] = ()
             if trace_path is not None:
                 rs_summary = summarize_trace_file(
                     trace_path,
@@ -940,6 +971,20 @@ class SandboxRunner:
                 rs_paths = tuple(
                     entry["relpath"] for entry in rs_summary.get("read_set", ())
                 )
+            elif fan_obs is not None:
+                fan_summary = fan_obs.summarize()
+                rs_sha256 = fan_summary["read_set_sha256"]
+                rs_count = fan_summary["read_set_count"]
+                rs_observer = fan_summary["observer"]
+                rs_paths = tuple(fan_summary["read_paths"])
+                ws_writes = tuple(fan_summary["write_paths"])
+                reasons: list[str] = []
+                if fan_summary.get("overflow"):
+                    reasons.append("fanotify_overflow")
+                if fan_summary.get("new_dir_race"):
+                    reasons.append("fanotify_new_dir_race")
+                obs_incomplete = bool(reasons)
+                incomplete_reasons = tuple(reasons)
             return self._result(
                 plan,
                 exit_code,
@@ -951,10 +996,15 @@ class SandboxRunner:
                 read_set_count=rs_count,
                 read_set_observer=rs_observer,
                 read_paths=rs_paths,
+                write_paths=ws_writes,
+                observer_incomplete=obs_incomplete,
+                incomplete_reasons=incomplete_reasons,
             )
         finally:
             if trace_path is not None:
                 trace_path.unlink(missing_ok=True)
+            if fan_obs is not None:
+                fan_obs.close()
 
 
 class LandlockRunner(SandboxRunner):
@@ -1626,6 +1676,8 @@ class Orchestrator:
         self.policy_version = POLICY_VERSION
         self._chains: dict[str, TaskChain] = {}
         self._last_exec: dict[str, ExecResult] = {}
+        self._exec_lock = threading.Lock()
+        self._active_runs_by_tenant: dict[str, dict[str, list[bool]]] = {}
         self.gnosis = GnosisTelemetry(
             self.state_dir / "gnosis_gate.json",
             gate_id=self.gate_id,
@@ -2298,7 +2350,16 @@ class Orchestrator:
         auto_rollback: bool = False,
         audit_read_set: bool = False,
         declared_effects: dict | None = None,
+        read_set_observer: str | None = None,
+        strict_assurance: bool = False,
     ) -> dict:
+        if read_set_observer is not None:
+            obs_req = str(read_set_observer).strip()
+            if obs_req not in ("none", "ptrace-strace", "fanotify-fid"):
+                raise ValueError(f"Unsupported read_set_observer: {obs_req!r}")
+            if audit_read_set and obs_req == "none":
+                raise ValueError("audit_read_set=True conflicts with read_set_observer='none'")
+            read_set_observer = obs_req
         # Authorization precedes the idempotency cache on every path: a cached
         # result is only returned to a caller that passes the tenant check and
         # presents a valid token bound to this slot/pass/agent, and only for
@@ -2456,17 +2517,41 @@ class Orchestrator:
             self._journal_run(slot_id, pid, pgid, unit, generation)
 
         run_slot = dict(slot)
-        run_slot["workspace"] = str(self.workspaces_dir / slot_id)
+        ws_dir = self.workspaces_dir / slot_id
+        run_slot["workspace"] = str(ws_dir)
         vishnu_checkpoint = (
             self._capture_git_checkpoint(slot_id, f"pre-gen{generation}")
             if auto_rollback
             else None
         )
+        track_fs_delta = (
+            effective_declared_effects is not None
+            or audit_read_set
+            or (read_set_observer is not None and read_set_observer != "none")
+        )
+        before_snap = snapshot_workspace(ws_dir) if track_fs_delta else {}
+        run_token = uuid.uuid4().hex
+        overlap_flag = [False]
+        with self._exec_lock:
+            active_map = self._active_runs_by_tenant.setdefault(tenant_id, {})
+            if active_map:
+                overlap_flag[0] = True
+                for other_flag in active_map.values():
+                    other_flag[0] = True
+            active_map[run_token] = overlap_flag
         try:
             # Planning can reject malformed payloads before a process exists;
             # use the same reservation/token cleanup as runner pre-start errors.
             runner_profile = self.runner.profile_for(run_slot, payload_ref) if isinstance(self.runner, SandboxRunner) else None
-            if audit_read_set:
+            if type(self.runner) in (SandboxRunner, LandlockRunner):
+                result = self.runner.run(
+                    run_slot,
+                    payload_ref,
+                    on_spawn=on_spawn,
+                    audit_read_set=audit_read_set,
+                    read_set_observer=read_set_observer,
+                )
+            elif audit_read_set:
                 result = self.runner.run(
                     run_slot,
                     payload_ref,
@@ -2484,6 +2569,23 @@ class Orchestrator:
                 )
                 self.registry.release_jti(jti)
             raise
+        finally:
+            with self._exec_lock:
+                active_map = self._active_runs_by_tenant.get(tenant_id)
+                if active_map is not None:
+                    active_map.pop(run_token, None)
+                    if not active_map:
+                        self._active_runs_by_tenant.pop(tenant_id, None)
+
+        if track_fs_delta:
+            after_snap = snapshot_workspace(ws_dir)
+            snap_writes = diff_workspace_snapshots(before_snap, after_snap)
+            if snap_writes:
+                result.write_paths = tuple(
+                    sorted(set(getattr(result, "write_paths", ()) or ()) | set(snap_writes))
+                )
+        if overlap_flag[0]:
+            result.concurrent_overlap = True
         self._last_exec[slot_id] = result
         self._run_path(slot_id).unlink(missing_ok=True)
 
@@ -2558,6 +2660,10 @@ class Orchestrator:
             obs_tier = execution_body["read_set_observer"]
             if obs_tier not in VALID_OBSERVERS:
                 obs_tier = "none"
+            strict_mode = bool(
+                strict_assurance
+                or (isinstance(slot_policy, dict) and slot_policy.get("strict_assurance"))
+            )
             observed_effects = ObservedEffects(
                 read_paths=tuple(getattr(result, "read_paths", ()) or ()),
                 write_paths=tuple(getattr(result, "write_paths", ()) or ()),
@@ -2566,23 +2672,19 @@ class Orchestrator:
                 observer=obs_tier,
                 enforcer_tier=execution_body["enforcer_tier"],
                 declared_effect_sha256=claims.get("declared_effect_sha256"),
+                strict_assurance=strict_mode,
+                observer_incomplete=bool(getattr(result, "observer_incomplete", False)),
+                incomplete_reasons=tuple(getattr(result, "incomplete_reasons", ()) or ()),
             )
             effect_check = build_effect_check_envelope(
                 declared_sig, observed_effects
             )
-            # Continuity Receipt v0 forbids floats in canonical_bytes.
-            effect_check["debt"] = (
-                int(effect_check["debt"])
-                if float(effect_check["debt"]).is_integer()
-                else f"{effect_check['debt']:.4f}"
-            )
+            # Continuity Receipt v0 forbids floats in canonical_bytes; encode
+            # debt and violation weights uniformly as fixed-point decimal strings.
+            effect_check["debt"] = f"{float(effect_check['debt']):.4f}"
             for v in effect_check.get("violations", ()):
-                if isinstance(v, dict) and isinstance(v.get("weight"), float):
-                    v["weight"] = (
-                        int(v["weight"])
-                        if v["weight"].is_integer()
-                        else f"{v['weight']:.4f}"
-                    )
+                if isinstance(v, dict) and v.get("weight") is not None:
+                    v["weight"] = f"{float(v['weight']):.4f}"
             execution_body["effect_check"] = effect_check
         execution = self._emit(
             slot,

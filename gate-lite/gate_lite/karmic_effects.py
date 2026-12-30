@@ -210,6 +210,8 @@ class ObservedEffects:
     observed_head: str | None = None
     referenced_claims: tuple[str, ...] = ()
     strict_assurance: bool = False
+    observer_incomplete: bool = False
+    incomplete_reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.observer not in VALID_OBSERVERS:
@@ -228,6 +230,8 @@ class EffectVerdict:
     observer: str = "none"
     enforcer_tier: str = "unknown"
     declared_effect_sha256: str = ""
+    observer_incomplete: bool = False
+    incomplete_reasons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -239,6 +243,8 @@ class EffectVerdict:
             "observer": self.observer,
             "enforcer_tier": self.enforcer_tier,
             "declared_effect_sha256": self.declared_effect_sha256,
+            "observer_incomplete": self.observer_incomplete,
+            "incomplete_reasons": list(self.incomplete_reasons),
         }
 
 
@@ -430,22 +436,29 @@ def verify_effects(declared: EffectSignature, observed: ObservedEffects) -> Effe
             observer=observed.observer,
             enforcer_tier=observed.enforcer_tier,
             declared_effect_sha256=declared_hash,
+            observer_incomplete=observed.observer_incomplete,
+            incomplete_reasons=observed.incomplete_reasons,
         )
 
-    # Honest boundary: unobserved runs cannot prove read/write purity.
+    # Honest boundary: unobserved or incomplete runs cannot prove read/write purity.
     needs_fs_observer = declared.pure or bool(declared.reads) or not declared.writes
-    if observed.observer == "none" and needs_fs_observer:
+    if (observed.observer == "none" and needs_fs_observer) or observed.observer_incomplete:
         if observed.strict_assurance:
-            w, hs = _add_violation(
+            reason_obs: Any = (
+                list(observed.incomplete_reasons)
+                if observed.observer_incomplete and observed.incomplete_reasons
+                else observed.observer
+            )
+            _w, hs = _add_violation(
                 violations,
                 rule="b5_insufficient_evidence_strict",
                 breach_class="B5",
-                expected="non-none fs observer",
-                observed="none",
+                expected="complete fs observer" if observed.observer_incomplete else "non-none fs observer",
+                observed=reason_obs,
                 weight=DEBT_B5_STRICT_INSUFFICIENT,
                 hard_stop=True,
             )
-            debt += w
+            debt += _w
             cb_open = cb_open or hs
         return EffectVerdict(
             verdict="INSUFFICIENT_EVIDENCE",
@@ -456,6 +469,8 @@ def verify_effects(declared: EffectSignature, observed: ObservedEffects) -> Effe
             observer=observed.observer,
             enforcer_tier=observed.enforcer_tier,
             declared_effect_sha256=declared_hash,
+            observer_incomplete=observed.observer_incomplete,
+            incomplete_reasons=observed.incomplete_reasons,
         )
 
     return EffectVerdict(
@@ -467,6 +482,8 @@ def verify_effects(declared: EffectSignature, observed: ObservedEffects) -> Effe
         observer=observed.observer,
         enforcer_tier=observed.enforcer_tier,
         declared_effect_sha256=declared_hash,
+        observer_incomplete=observed.observer_incomplete,
+        incomplete_reasons=observed.incomplete_reasons,
     )
 
 
